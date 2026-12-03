@@ -1642,7 +1642,7 @@ function SecurityPanel() {
             <Typography.Paragraph type="secondary">
               如忘记在其他设备退出，可撤销其他管理员会话和待完成的登录验证。当前会话保留，无需重新登录。
             </Typography.Paragraph>
-            <Form form={sessionForm} layout="vertical" onFinish={handleRevokeSessions} requiredMark={false} style={{ maxWidth: 360 }}>
+            <Form form={sessionForm} name="admin_session_revocation" layout="vertical" onFinish={handleRevokeSessions} requiredMark={false} style={{ maxWidth: 360 }}>
               <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
                 <Input.Password autoComplete="current-password" />
               </Form.Item>
@@ -1650,7 +1650,7 @@ function SecurityPanel() {
             </Form>
           </Card>
           <Card title="修改密码">
-            <Form form={pwForm} layout="vertical" onFinish={handleChangePassword} requiredMark={false} style={{ maxWidth: 360 }}>
+            <Form form={pwForm} name="admin_change_password" layout="vertical" onFinish={handleChangePassword} requiredMark={false} style={{ maxWidth: 360 }}>
               <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
                 <Input.Password placeholder="当前密码" />
               </Form.Item>
@@ -1681,7 +1681,7 @@ function SecurityPanel() {
                 <Typography.Text type="secondary">
                   登录时需输入 Google Authenticator / Authy 等 App 中的 6 位验证码。
                 </Typography.Text>
-                <Form form={disableTotpForm} layout="vertical" onFinish={handleDisableTotp} requiredMark={false}>
+                <Form form={disableTotpForm} name="admin_disable_totp" layout="vertical" onFinish={handleDisableTotp} requiredMark={false}>
                   <Form.Item name="current_password" label="当前管理员密码" rules={[{ required: true, message: '请输入当前密码' }]}>
                     <Input.Password autoComplete="current-password" />
                   </Form.Item>
@@ -1713,7 +1713,7 @@ function SecurityPanel() {
                   </div>
                 </div>
                 <Typography.Text strong>2. 输入管理员密码和新绑定验证器显示的 6 位验证码</Typography.Text>
-                <Form form={codeForm} layout="vertical" onFinish={handleEnableTotp} requiredMark={false}>
+                <Form form={codeForm} name="admin_enable_totp" layout="vertical" onFinish={handleEnableTotp} requiredMark={false}>
                   <Form.Item name="current_password" label="当前管理员密码" rules={[{ required: true, message: '请输入当前密码' }]}>
                     <Input.Password autoComplete="current-password" />
                   </Form.Item>
