@@ -10,7 +10,7 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
-from api.auth import AdminSession, _config, admin_totp_configuration, password_hash_scheme
+from api.auth import AdminSession, _config, admin_idle_timeout, admin_totp_configuration, password_hash_scheme
 from core.admin_security_events import AdminSecurityEvent
 from core.config_store import ConfigItem
 from core.db import engine
@@ -61,8 +61,20 @@ def _filesystem_status(database: Path) -> dict[str, str]:
     }
 
 
+def _idle_status() -> str:
+    try:
+        return "enabled" if admin_idle_timeout() else "disabled"
+    except ValueError:
+        # Startup refuses invalid values. Report the condition only, never
+        # echo process environment values into a diagnostic.
+        return "invalid_configuration"
+
+
 def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, str], int]:
-    results = {} if filesystem_only else {"configured_bind": _bind_scope(os.environ.get("HOST", "127.0.0.1"))}
+    results = {} if filesystem_only else {
+        "configured_bind": _bind_scope(os.environ.get("HOST", "127.0.0.1")),
+        "admin_idle_timeout": _idle_status(),
+    }
     try:
         database, readonly = open_admin_db_readonly(engine)
     except (LocalAdminDatabaseError, OSError):
@@ -94,6 +106,7 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
 
     action = any((
         results["configured_bind"] != "loopback",
+        results["admin_idle_timeout"] == "invalid_configuration",
         filesystem_action,
         results["session_table"] != "present",
         results["audit_table"] != "present",
@@ -114,6 +127,8 @@ def main() -> None:
     else:
         for key, value in results.items():
             print(f"{key}: {value}")
+        if results.get("admin_idle_timeout") == "invalid_configuration":
+            print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
         print("POSIX mode metadata only: ACLs and higher ancestor directories are not checked.")
         if not args.filesystem_only:
             print("Configured bind only: live sockets, host container ports, and reverse proxies are not checked.")

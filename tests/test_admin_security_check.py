@@ -164,3 +164,37 @@ def test_filesystem_check_includes_existing_rollback_journal(tmp_path, monkeypat
         assert (journal.stat().st_mode & 0o777) == 0o644
     finally:
         engine.dispose()
+
+
+def test_idle_timeout_check_uses_startup_validation_without_echoing_value(tmp_path, monkeypatch, capsys):
+    filename = tmp_path / "synthetic-self-check.sqlite"
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(auth, "engine", engine)
+    monkeypatch.setattr(check, "engine", engine)
+    monkeypatch.setattr(auth, "_get_env_fallback_value", lambda key: "")
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    auth.initialize_admin("synthetic-no-real-password")
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", "JBSWY3DPEHPK3PXP")
+    monkeypatch.setattr("sys.argv", ["admin_security_check", "--json"])
+
+    try:
+        for setting, expected, exit_code in (
+            ("0", "disabled", 0),
+            ("120", "enabled", 0),
+            ("86400", "enabled", 0),
+            ("119", "invalid_configuration", 1),
+            ("86401", "invalid_configuration", 1),
+            ("synthetic-private-value", "invalid_configuration", 1),
+        ):
+            monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", setting)
+            with pytest.raises(SystemExit) as raised:
+                check.main()
+            assert raised.value.code == exit_code
+            output = capsys.readouterr().out
+            assert json.loads(output)["admin_idle_timeout"] == expected
+            assert "synthetic-private-value" not in output
+        filesystem, _ = check.collect_local_checks(filesystem_only=True)
+        assert "admin_idle_timeout" not in filesystem
+    finally:
+        engine.dispose()
