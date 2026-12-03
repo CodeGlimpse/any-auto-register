@@ -227,6 +227,8 @@ Docker Compose 部署请在运行中的容器内交互执行 `docker compose exe
 
 在服务主机上使用同一 Python 环境和数据库，运行 `python -m scripts.admin_security_events --limit 20`。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_events --limit 20`。记录仅包括成功完成的管理员初始化、登录、会话撤销、密码和双因素设置变更，只存事件类型和 UTC 时间，不存密码、令牌、验证码、IP 或设备信息。记录自升级后开始，保留最近 200 条，不会补录历史，也不能替代独立的防篡改审计。
 
+本机安全自检可运行 `python -m scripts.admin_security_check`（`--json` 输出便于巡检）。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_check`。命令只读检查管理员密码哈希类型、是否配置双因素、会话与审计表、当前终端的监听地址配置，以及 POSIX 下数据库主文件的权限位，不输出配置原值或数据库路径。退出码 `0` 表示检查项符合预期，`1` 表示有待核查项，`2` 表示数据库不可用。它不会验证实际监听端口、Nginx 反代、容器宿主机端口、SQLite 辅助文件或文件 ACL；Compose 内部监听所有接口并不代表宿主机已公开管理端口。当显示 `legacy_sha256` 时，已有管理员完成一次正常登录后会升级密码哈希。
+
 运行在主机上时默认只监听 `127.0.0.1`；Compose 在容器内部监听、宿主机仅发布 `127.0.0.1:8000`。自行使用 Docker 运行也应明确限制宿主机端口发布，例如 `-e HOST=0.0.0.0 -p 127.0.0.1:8000:8000`。不要直接公开管理端口。账号 CSV 只包含元数据；历史导出和已有数据库备份不受此更改影响，仍应作为敏感数据保护。
 
 

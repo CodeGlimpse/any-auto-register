@@ -1,14 +1,13 @@
 """Read the recent administrator security trail on the host."""
 import argparse
-import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy import inspect
-from sqlmodel import Session, create_engine
+from sqlmodel import Session
 
 from core.admin_security_events import AdminEventKind, AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events
 from core.db import engine
+from core.local_admin_db import LocalAdminDatabaseError, open_admin_db_readonly
 
 
 def main() -> None:
@@ -17,14 +16,10 @@ def main() -> None:
     args = parser.parse_args()
     if not 1 <= args.limit <= RETENTION_LIMIT:
         parser.error(f"--limit must be between 1 and {RETENTION_LIMIT}")
-    if engine.dialect.name != "sqlite" or not engine.url.database or engine.url.database == ":memory:":
-        raise SystemExit("The local audit reader requires an on-disk SQLite database.")
-    database = Path(engine.url.database).resolve()
-    if not database.is_file():
-        raise SystemExit("Database file not found; verify that the command uses the application's database.")
-    readonly = create_engine(
-        "sqlite://", creator=lambda: sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
-    )
+    try:
+        _, readonly = open_admin_db_readonly(engine)
+    except LocalAdminDatabaseError as exc:
+        raise SystemExit(str(exc)) from None
     try:
         if not inspect(readonly).has_table(AdminSecurityEvent.__tablename__):
             raise SystemExit("The updated administrator service has not initialized the audit table.")

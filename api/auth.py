@@ -155,10 +155,25 @@ def _hash_pw(password: str) -> str:
     return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt}${value.hex()}"
 
 
+_LEGACY_HASH = re.compile(r"[0-9a-f]{64}")
+_PBKDF2_HASH = re.compile(rf"pbkdf2_sha256\${_PBKDF2_ROUNDS}\$([0-9a-f]{{32}})\$([0-9a-f]{{64}})")
+
+
+def password_hash_scheme(stored: str) -> str:
+    """Classify the verifier without returning it."""
+    if not stored:
+        return "not_configured"
+    if _LEGACY_HASH.fullmatch(stored):
+        return "legacy_sha256"
+    if _PBKDF2_HASH.fullmatch(stored):
+        return "pbkdf2_sha256"
+    return "unsupported"
+
+
 def _check_password(password: str, stored: str) -> bool:
-    if re.fullmatch(r"[0-9a-f]{64}", stored):
+    if _LEGACY_HASH.fullmatch(stored):
         return hmac.compare_digest(_digest(password), stored)
-    match = re.fullmatch(r"pbkdf2_sha256\$600000\$([0-9a-f]{32})\$([0-9a-f]{64})", stored)
+    match = _PBKDF2_HASH.fullmatch(stored)
     if match is None:
         return False
     salt, expected = match.groups()
