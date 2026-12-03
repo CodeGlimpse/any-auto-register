@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import re
 from contextlib import contextmanager
 import secrets
@@ -27,6 +28,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 _bearer = HTTPBearer(auto_error=False)
 _MAX_TOTP_ATTEMPTS = 5
+_SESSION_TTL = 7 * 86400
 
 
 # Store only token digests; legacy JWTs have no matching session and are rejected.
@@ -38,6 +40,7 @@ class AdminSession(SQLModel, table=True):
     generation: str
     upgraded_hash: str = ""
     failed_totp_attempts: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default=text("0")))
+    last_seen_at: float | None = None
 
 
 @contextmanager
@@ -51,12 +54,14 @@ def _write_auth():
         db.commit()
 
 
-def migrate_admin_session_attempts() -> None:
-    """Add the counter to upgraded local databases without changing existing sessions."""
+def migrate_admin_sessions() -> None:
+    """Add admin-only columns to upgraded SQLite databases without rewriting existing rows."""
     with _write_auth() as db:
         columns = {row["name"] for row in db.exec(text("PRAGMA table_info(admin_sessions)")).mappings()}
         if "failed_totp_attempts" not in columns:
             db.exec(text("ALTER TABLE admin_sessions ADD COLUMN failed_totp_attempts INTEGER NOT NULL DEFAULT 0"))
+        if "last_seen_at" not in columns:
+            db.exec(text("ALTER TABLE admin_sessions ADD COLUMN last_seen_at FLOAT"))
 
 
 def _config(db: Session, key: str) -> str:
@@ -83,33 +88,68 @@ def _generation(db: Session) -> str:
     return _digest(_config(db, "auth_password_hash") + "\0" + _config(db, "auth_totp_secret"))
 
 
+def admin_idle_timeout() -> int:
+    """Optional maximum idle duration, in seconds; zero preserves existing behavior."""
+    configured = os.getenv("APP_ADMIN_IDLE_SECONDS", "0").strip()
+    if not re.fullmatch(r"[0-9]{1,5}", configured):
+        raise ValueError("APP_ADMIN_IDLE_SECONDS must be 0 or an integer between 120 and 86400.")
+    seconds = int(configured)
+    if seconds != 0 and not 120 <= seconds <= 86400:
+        raise ValueError("APP_ADMIN_IDLE_SECONDS must be 0 or an integer between 120 and 86400.")
+    return seconds
+
+
+def _last_session_activity(row: AdminSession) -> float:
+    # When enabling the feature on an existing installation, use the issue
+    # time for untracked sessions rather than silently giving a new idle window.
+    return row.last_seen_at if row.last_seen_at is not None else row.expires_at - _SESSION_TTL
+
+
 def _issue(db: Session, purpose: str = "session", upgraded_hash: str = "") -> str:
     now = time.time()
     db.exec(delete(AdminSession).where(AdminSession.expires_at <= now))
     token = secrets.token_urlsafe(32)
     db.add(AdminSession(
         digest=_digest(token), purpose=purpose, generation=_generation(db),
-        expires_at=now + (300 if purpose == "totp" else 7 * 86400),
+        expires_at=now + (300 if purpose == "totp" else _SESSION_TTL),
+        last_seen_at=now if purpose == "session" and admin_idle_timeout() else None,
         upgraded_hash=upgraded_hash,
     ))
     return token
 
 
-def _lookup(db: Session, token: str, purpose: str = "session") -> AdminSession:
+def _lookup(db: Session, token: str, purpose: str = "session", *, now: float | None = None) -> AdminSession:
+    if now is None:
+        now = time.time()
     error = HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token) or not _config(db, "auth_password_hash"):
         raise error
     row = db.get(AdminSession, _digest(token))
-    if row is None or row.purpose != purpose or row.expires_at <= time.time():
+    if row is None or row.purpose != purpose or row.expires_at <= now:
         raise error
     if not hmac.compare_digest(row.generation, _generation(db)):
+        raise error
+    idle = admin_idle_timeout() if purpose == "session" else 0
+    if idle and _last_session_activity(row) + idle <= now:
         raise error
     return row
 
 
 def verify_token(token: str) -> None:
+    idle = admin_idle_timeout()
+    refresh_after = min(60, idle // 4)
+    now = time.time()
     with Session(engine) as db:
-        _lookup(db, token)
+        row = _lookup(db, token, now=now)
+        if not idle or now - _last_session_activity(row) < refresh_after:
+            return
+    with _write_auth() as db:
+        # Re-read under SQLite's write lock so an overlapping logout, expiry
+        # or another activity update cannot be overwritten or resurrected.
+        now = time.time()
+        row = _lookup(db, token, now=now)
+        if now - _last_session_activity(row) >= refresh_after:
+            row.last_seen_at = now
 
 
 def _bearer_token(credentials: Optional[HTTPAuthorizationCredentials]) -> str:
@@ -202,7 +242,7 @@ def initialize_admin(password: str) -> None:
     digest = _hash_pw(password)
     ConfigItem.__table__.create(engine, checkfirst=True)
     AdminSession.__table__.create(engine, checkfirst=True)
-    migrate_admin_session_attempts()
+    migrate_admin_sessions()
     AdminSecurityEvent.__table__.create(engine, checkfirst=True)
     with _write_auth() as db:
         if _config(db, "auth_password_hash"):

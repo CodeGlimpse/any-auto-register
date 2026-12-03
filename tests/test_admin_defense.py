@@ -397,10 +397,91 @@ def test_admin_totp_attempt_migration_preserves_existing_rows(tmp_path, monkeypa
             "CREATE TABLE admin_sessions (digest TEXT PRIMARY KEY, purpose TEXT, expires_at REAL, generation TEXT, upgraded_hash TEXT)"
         ))
         connection.execute(text("INSERT INTO admin_sessions VALUES ('synthetic', 'session', 100, 'sample', '')"))
-    auth.migrate_admin_session_attempts()
-    auth.migrate_admin_session_attempts()
+    auth.migrate_admin_sessions()
+    auth.migrate_admin_sessions()
     with Session(database) as db:
         original = db.get(auth.AdminSession, "synthetic")
         assert original.purpose == "session"
         assert original.failed_totp_attempts == 0
+        assert original.last_seen_at is None
     database.dispose()
+
+
+def test_optional_admin_idle_expiry_limits_writes_and_expires(isolated_admin, monkeypatch):
+    from types import SimpleNamespace
+
+    client, database = isolated_admin
+    now = 1_800_000_000
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", "120")
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+
+    def last_seen():
+        with Session(database) as db:
+            return db.get(auth.AdminSession, auth._digest(token)).last_seen_at
+
+    assert last_seen() == now
+    now += 20
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
+    assert last_seen() == now - 20  # no write before the 30-second interval
+    now += 10
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
+    assert last_seen() == now
+    now += 120
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 401
+    assert last_seen() == now - 120  # an expired token cannot refresh itself
+
+
+def test_idle_expiry_is_opt_in_and_does_not_extend_absolute_expiry(isolated_admin, monkeypatch):
+    from types import SimpleNamespace
+
+    client, database = isolated_admin
+    now = 1_800_000_000
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", "0")
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    now += 500
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
+    with Session(database) as db:
+        assert db.get(auth.AdminSession, auth._digest(token)).last_seen_at is None
+    monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", "120")
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 401
+    refreshed = log_in(client)["access_token"]
+    with auth._write_auth() as db:
+        db.get(auth.AdminSession, auth._digest(refreshed)).expires_at = now + 10
+    now += 10
+    assert client.get("/api/accounts", headers=bearer(refreshed)).status_code == 401
+    monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", "synthetic-malformed-config")
+    with pytest.raises(ValueError, match="integer between") as exc:
+        auth.admin_idle_timeout()
+    assert "synthetic-malformed" not in str(exc.value)
+
+
+def test_idle_refresh_rechecks_concurrent_revocation_under_lock(isolated_admin, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    client, database = isolated_admin
+    now = 1_800_000_000
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", "120")
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    now += 30
+    transaction = auth._write_auth
+
+    @contextmanager
+    def simulated_revocation():
+        # Deterministically interleave a logout after the first read and
+        # before the would-be idle refresh acquires its write lock.
+        with transaction() as db:
+            db.delete(db.get(auth.AdminSession, auth._digest(token)))
+        with transaction() as db:
+            yield db
+
+    monkeypatch.setattr(auth, "_write_auth", simulated_revocation)
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 401
+    with Session(database) as db:
+        assert db.get(auth.AdminSession, auth._digest(token)) is None

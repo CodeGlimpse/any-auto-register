@@ -13,6 +13,7 @@ services:
       HOST: 0.0.0.0
       PORT: "8000"
       APP_RELOAD: "0"
+      APP_ADMIN_IDLE_SECONDS: "${APP_ADMIN_IDLE_SECONDS:-0}"
       APP_CONDA_ENV: docker
       APP_RUNTIME_DIR: /runtime
       APP_ENABLE_SOLVER: "1"
