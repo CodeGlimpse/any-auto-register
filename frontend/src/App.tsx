@@ -78,11 +78,14 @@ function AppContent() {
   }, [])
 
   const handleLogout = async () => {
+    const session = getToken()
     setLoggingOut(true)
     setLogoutError(false)
     try {
       await apiFetch('/auth/logout', { method: 'POST' })
-      clearToken()
+      // The server revoked the session sent with this request, not a new
+      // login that another tab may have installed while it was pending.
+      if (getToken() === session) clearToken()
       navigate('/login', { replace: true })
     } catch {
       // A connection error does not confirm server-side revocation.
