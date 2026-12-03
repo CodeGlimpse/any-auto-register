@@ -213,6 +213,19 @@ python main.py
 http://localhost:8000
 ```
 
+### 初始化管理后台
+
+管理 API 在创建管理员前拒绝访问，不能从浏览器设置初始密码或关闭认证。在项目根目录、使用后端的 Python 环境且确认使用同一数据库时，执行：
+
+```bash
+python -m scripts.init_admin
+```
+
+Docker Compose 部署请在运行中的容器内交互执行 `docker compose exec app python -m scripts.init_admin`，以使用正常挂载的数据库。密码通过本机交互输入，不放在命令行参数或 URL。管理员密码至少需 12 个字符；已配置密码的安装不需要重新初始化，原密码在首次成功登录（启用 2FA 时需完成验证）后会升级哈希。旧令牌会失效；修改密码或 2FA 后也须重新登录。网页退出会撤销当前会话。
+
+运行在主机上时默认只监听 `127.0.0.1`；Compose 在容器内部监听、宿主机仅发布 `127.0.0.1:8000`。自行使用 Docker 运行也应明确限制宿主机端口发布，例如 `-e HOST=0.0.0.0 -p 127.0.0.1:8000:8000`。不要直接公开管理端口。账号 CSV 只包含元数据；历史导出和已有数据库备份不受此更改影响，仍应作为敏感数据保护。
+
+
 > 如果你已经执行过 `npm run build`，前端会由 FastAPI 直接托管，因此访问的是 `8000`，不是 `5173`。
 
 ## Windows 启动脚本说明
@@ -364,7 +377,7 @@ DATABASE_URL=sqlite:////app/data/account_manager.db
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | FastAPI 监听地址 |
+| `HOST` | `127.0.0.1` | FastAPI 默认监听地址；Compose 仅在容器内部覆盖为 `0.0.0.0` |
 | `PORT` | `8000` | FastAPI 监听端口 |
 | `DATABASE_URL` | `sqlite:////app/data/account_manager.db` | SQLite 数据库地址 |
 | `APP_ENABLE_SOLVER` | `1` | 是否自动启动本地 Solver，设为 `0` 可禁用 |

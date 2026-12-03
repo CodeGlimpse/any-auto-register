@@ -1,98 +1,185 @@
-"""Authentication API: password login, JWT session, TOTP 2FA."""
+"""Local admin authentication: salted passwords, revocable sessions, TOTP."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
-import json as _json
-import os
+import re
+from contextlib import contextmanager
 import secrets
 import struct
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field as BodyField
+from sqlalchemy import delete, text
+from sqlmodel import Field, SQLModel, Session
+
+from core.db import engine
+from core.config_store import ConfigItem, _get_env_fallback_value
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 _bearer = HTTPBearer(auto_error=False)
 
 
-# ── Config helpers ─────────────────────────────────────────────────────────────
-
-def _cfg():
-    from core.config_store import config_store
-    return config_store
-
-
-# ── JWT (HS256, stdlib only) ───────────────────────────────────────────────────
-
-def _jwt_secret() -> str:
-    env_secret = os.getenv("APP_JWT_SECRET", "")
-    if env_secret:
-        return env_secret
-    stored = _cfg().get("auth_jwt_secret", "")
-    if not stored:
-        stored = secrets.token_hex(32)
-        _cfg().set("auth_jwt_secret", stored)
-    return stored
+# Store only token digests; legacy JWTs have no matching session and are rejected.
+class AdminSession(SQLModel, table=True):
+    __tablename__ = "admin_sessions"
+    digest: str = Field(primary_key=True)
+    purpose: str
+    expires_at: float = Field(index=True)
+    generation: str
+    upgraded_hash: str = ""
 
 
-def _b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+@contextmanager
+def _write_auth():
+    with Session(engine) as db:
+        # The application's SQLite store needs a write lock before reading the
+        # authentication state, so concurrent bootstrap/migration/rotation
+        # cannot overwrite each other or consume the same challenge twice.
+        db.exec(text("BEGIN IMMEDIATE"))
+        yield db
+        db.commit()
 
 
-def _b64url_decode(s: str) -> bytes:
-    pad = 4 - len(s) % 4
-    if pad != 4:
-        s += "=" * pad
-    return base64.urlsafe_b64decode(s)
+def _config(db: Session, key: str) -> str:
+    item = db.get(ConfigItem, key)
+    if item is not None:
+        return item.value
+    return _get_env_fallback_value(key)
 
 
-def create_token(expire_seconds: int = 86400 * 7) -> str:
-    header = _b64url_encode(_json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = _b64url_encode(_json.dumps({
-        "sub": "admin",
-        "exp": int(time.time()) + expire_seconds,
-        "iat": int(time.time()),
-    }).encode())
-    sig = _b64url_encode(
-        hmac.new(_jwt_secret().encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
-    )
-    return f"{header}.{payload}.{sig}"
+def _set_config(db: Session, key: str, value: str) -> None:
+    item = db.get(ConfigItem, key)
+    if item is None:
+        db.add(ConfigItem(key=key, value=value))
+    else:
+        item.value = value
+    db.flush()
 
 
-def verify_token(token: str) -> dict:
-    try:
-        header, payload, sig = token.split(".")
-    except ValueError:
-        raise HTTPException(status_code=401, detail="无效的令牌")
-    expected = _b64url_encode(
-        hmac.new(_jwt_secret().encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
-    )
-    if not hmac.compare_digest(sig, expected):
-        raise HTTPException(status_code=401, detail="令牌签名无效")
-    try:
-        data = _json.loads(_b64url_decode(payload))
-    except Exception:
-        raise HTTPException(status_code=401, detail="令牌格式错误")
-    if data.get("exp", 0) < time.time():
-        raise HTTPException(status_code=401, detail="令牌已过期，请重新登录")
-    return data
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _generation(db: Session) -> str:
+    return _digest(_config(db, "auth_password_hash") + "\0" + _config(db, "auth_totp_secret"))
+
+
+def _issue(db: Session, purpose: str = "session", upgraded_hash: str = "") -> str:
+    now = time.time()
+    db.exec(delete(AdminSession).where(AdminSession.expires_at <= now))
+    token = secrets.token_urlsafe(32)
+    db.add(AdminSession(
+        digest=_digest(token), purpose=purpose, generation=_generation(db),
+        expires_at=now + (300 if purpose == "totp" else 7 * 86400),
+        upgraded_hash=upgraded_hash,
+    ))
+    return token
+
+
+def _lookup(db: Session, token: str, purpose: str = "session") -> AdminSession:
+    error = HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token) or not _config(db, "auth_password_hash"):
+        raise error
+    row = db.get(AdminSession, _digest(token))
+    if row is None or row.purpose != purpose or row.expires_at <= time.time():
+        raise error
+    if not hmac.compare_digest(row.generation, _generation(db)):
+        raise error
+    return row
+
+
+def verify_token(token: str) -> None:
+    with Session(engine) as db:
+        _lookup(db, token)
+
+
+def _bearer_token(credentials: Optional[HTTPAuthorizationCredentials]) -> str:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="未认证")
+    return credentials.credentials
 
 
 def require_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> None:
-    if credentials is None:
-        raise HTTPException(status_code=401, detail="未认证")
-    verify_token(credentials.credentials)
+    verify_token(_bearer_token(credentials))
 
 
-# ── Password ───────────────────────────────────────────────────────────────────
+_PUBLIC_AUTH_ROUTES = {
+    ("GET", "/api/auth/status"),
+    ("POST", "/api/auth/login"),
+    ("POST", "/api/auth/verify-totp"),
+}
+
+
+async def protect_admin_api(request: Request, call_next):
+    path = request.url.path.rstrip("/")
+    if path != "/api" and not path.startswith("/api/"):
+        return await call_next(request)
+    if (request.method, path) not in _PUBLIC_AUTH_ROUTES:
+        try:
+            scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer":
+                raise HTTPException(status_code=401, detail="未认证，请先登录")
+            # SQLite operations should not block the asynchronous ASGI loop.
+            from starlette.concurrency import run_in_threadpool
+            await run_in_threadpool(verify_token, token)
+        except HTTPException as exc:
+            return JSONResponse(
+                {"detail": exc.detail}, status_code=exc.status_code, headers={"Cache-Control": "no-store"},
+            )
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def safe_admin_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # Keep field/type hints without returning submitted passwords or tokens.
+    errors = [{"loc": error["loc"], "type": error["type"], "msg": error["msg"]} for error in exc.errors()]
+    return JSONResponse({"detail": errors}, status_code=422)
+
+
+_PBKDF2_ROUNDS = 600_000
+
 
 def _hash_pw(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    salt = secrets.token_hex(16)
+    value = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt}${value.hex()}"
+
+
+def _check_password(password: str, stored: str) -> bool:
+    if re.fullmatch(r"[0-9a-f]{64}", stored):
+        return hmac.compare_digest(_digest(password), stored)
+    match = re.fullmatch(r"pbkdf2_sha256\$600000\$([0-9a-f]{32})\$([0-9a-f]{64})", stored)
+    if match is None:
+        return False
+    salt, expected = match.groups()
+    value = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), _PBKDF2_ROUNDS)
+    return hmac.compare_digest(value.hex(), expected)
+
+
+def _validate_new_password(password: str) -> None:
+    if len(password) < 12 or len(password) > 1024:
+        raise ValueError("管理员密码长度必须为 12 至 1024 字符")
+
+
+def initialize_admin(password: str) -> None:
+    """Only exposed through the local CLI; never reset an existing admin."""
+    _validate_new_password(password)
+    digest = _hash_pw(password)
+    ConfigItem.__table__.create(engine, checkfirst=True)
+    AdminSession.__table__.create(engine, checkfirst=True)
+    with _write_auth() as db:
+        if _config(db, "auth_password_hash"):
+            raise ValueError("管理员已初始化，不会覆盖现有密码")
+        _set_config(db, "auth_password_hash", digest)
 
 
 # ── TOTP (RFC 6238, stdlib only) ───────────────────────────────────────────────
@@ -117,36 +204,29 @@ def _totp_at(secret: str, counter: int) -> str:
 
 def verify_totp(secret: str, code: str) -> bool:
     counter = int(time.time()) // 30
-    user_code = str(code).strip().zfill(6)
+    user_code = str(code).strip()
+    if not re.fullmatch(r"[0-9]{6}", user_code):
+        return False
     for delta in (-1, 0, 1):
         if hmac.compare_digest(_totp_at(secret, counter + delta), user_code):
             return True
     return False
 
 
-# ── Pending 2FA sessions (in-memory) ──────────────────────────────────────────
-
-_pending_2fa: dict[str, float] = {}  # temp_token -> expires_at
-
-
 # ── Schemas ────────────────────────────────────────────────────────────────────
 
 class LoginRequest(BaseModel):
-    password: str
+    password: str = BodyField(max_length=1024)
 
 
 class TotpVerifyRequest(BaseModel):
-    temp_token: str
-    code: str
-
-
-class SetupPasswordRequest(BaseModel):
-    password: str
+    temp_token: str = BodyField(max_length=100)
+    code: str = BodyField(max_length=6)
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: str = BodyField(max_length=1024)
+    new_password: str = BodyField(max_length=1024)
 
 
 class EnableTotpRequest(BaseModel):
@@ -158,91 +238,74 @@ class EnableTotpRequest(BaseModel):
 
 @router.get("/status")
 def auth_status():
-    cfg = _cfg()
-    return {
-        "has_password": bool(cfg.get("auth_password_hash", "")),
-        "has_totp": bool(cfg.get("auth_totp_secret", "")),
-    }
-
-
-@router.post("/setup")
-def setup_password(
-    body: SetupPasswordRequest,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
-):
-    """Set initial password, or update it only when the caller is already authenticated."""
-    if not body.password or len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="密码至少需要 6 位")
-    cfg = _cfg()
-    if cfg.get("auth_password_hash", ""):
-        if credentials is None:
-            raise HTTPException(status_code=401, detail="未认证")
-        verify_token(credentials.credentials)
-    cfg.set("auth_password_hash", _hash_pw(body.password))
-    token = create_token()
-    return {"ok": True, "access_token": token, "token_type": "bearer"}
-
-
-@router.post("/disable")
-def disable_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
-    """Disable password protection. Requires auth only if a password is currently set."""
-    cfg = _cfg()
-    if cfg.get("auth_password_hash", ""):
-        if credentials is None:
-            raise HTTPException(status_code=401, detail="未认证")
-        verify_token(credentials.credentials)
-    cfg.set("auth_password_hash", "")
-    cfg.set("auth_totp_secret", "")
-    return {"ok": True}
+    with Session(engine) as db:
+        initialized = bool(_config(db, "auth_password_hash"))
+        return {"has_password": initialized, "has_totp": initialized and bool(_config(db, "auth_totp_secret"))}
 
 
 @router.post("/login")
 def login(body: LoginRequest):
-    cfg = _cfg()
-    stored = cfg.get("auth_password_hash", "")
-    if not stored:
-        raise HTTPException(status_code=403, detail="no_password_set")
-    if not hmac.compare_digest(_hash_pw(body.password), stored):
-        raise HTTPException(status_code=401, detail="密码错误")
-    totp_secret = cfg.get("auth_totp_secret", "")
-    if totp_secret:
-        temp = secrets.token_hex(24)
-        _pending_2fa[temp] = time.time() + 300  # 5 min expiry
-        return {"requires_2fa": True, "temp_token": temp}
-    token = create_token()
-    return {"requires_2fa": False, "access_token": token, "token_type": "bearer"}
+    with Session(engine) as db:
+        stored = _config(db, "auth_password_hash")
+        if not stored:
+            raise HTTPException(status_code=403, detail="请先在运行主机上初始化管理员")
+        if not _check_password(body.password, stored):
+            raise HTTPException(status_code=401, detail="密码错误")
+    upgraded = _hash_pw(body.password) if "$" not in stored else ""
+    with _write_auth() as db:
+        if _config(db, "auth_password_hash") != stored:
+            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+        if _config(db, "auth_totp_secret"):
+            return {"requires_2fa": True, "temp_token": _issue(db, "totp", upgraded)}
+        if upgraded:
+            _set_config(db, "auth_password_hash", upgraded)
+        return {"requires_2fa": False, "access_token": _issue(db), "token_type": "bearer"}
 
 
 @router.post("/verify-totp")
 def verify_totp_route(body: TotpVerifyRequest):
-    expiry = _pending_2fa.get(body.temp_token)
-    if not expiry or time.time() > expiry:
-        raise HTTPException(status_code=401, detail="临时令牌无效或已过期，请重新登录")
-    cfg = _cfg()
-    secret = cfg.get("auth_totp_secret", "")
-    if not secret:
-        raise HTTPException(status_code=400, detail="2FA 未启用")
-    if not verify_totp(secret, body.code):
-        raise HTTPException(status_code=400, detail="验证码错误")
-    _pending_2fa.pop(body.temp_token, None)
-    token = create_token()
-    return {"access_token": token, "token_type": "bearer"}
+    with _write_auth() as db:
+        pending = _lookup(db, body.temp_token, "totp")
+        secret = _config(db, "auth_totp_secret")
+        if not secret or not verify_totp(secret, body.code):
+            raise HTTPException(status_code=400, detail="验证码错误")
+        upgraded = pending.upgraded_hash
+        db.delete(pending)
+        if upgraded:
+            _set_config(db, "auth_password_hash", upgraded)
+        return {"access_token": _issue(db), "token_type": "bearer"}
 
 
 @router.post("/logout")
-def logout():
+def logout(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+    token = _bearer_token(credentials)
+    with _write_auth() as db:
+        db.delete(_lookup(db, token))
     return {"ok": True}
 
 
-@router.post("/change-password", dependencies=[Depends(require_auth)])
-def change_password(body: ChangePasswordRequest):
-    cfg = _cfg()
-    stored = cfg.get("auth_password_hash", "")
-    if stored and not hmac.compare_digest(_hash_pw(body.current_password), stored):
-        raise HTTPException(status_code=400, detail="当前密码错误")
-    if not body.new_password or len(body.new_password) < 6:
-        raise HTTPException(status_code=400, detail="新密码至少需要 6 位")
-    cfg.set("auth_password_hash", _hash_pw(body.new_password))
+@router.post("/change-password")
+def change_password(
+    body: ChangePasswordRequest,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+):
+    token = _bearer_token(credentials)
+    try:
+        _validate_new_password(body.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with Session(engine) as db:
+        _lookup(db, token)
+        stored = _config(db, "auth_password_hash")
+        if not _check_password(body.current_password, stored):
+            raise HTTPException(status_code=400, detail="当前密码错误")
+    replacement = _hash_pw(body.new_password)
+    with _write_auth() as db:
+        _lookup(db, token)
+        if _config(db, "auth_password_hash") != stored:
+            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+        _set_config(db, "auth_password_hash", replacement)
+        db.exec(delete(AdminSession))
     return {"ok": True}
 
 
@@ -252,17 +315,23 @@ def setup_2fa():
     return {"secret": secret, "uri": totp_uri(secret)}
 
 
-@router.post("/2fa/enable", dependencies=[Depends(require_auth)])
-def enable_2fa(body: EnableTotpRequest):
-    if not body.secret or len(body.secret) < 16:
+@router.post("/2fa/enable")
+def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+    if not re.fullmatch(r"[A-Z2-7]{32}", body.secret):
         raise HTTPException(status_code=400, detail="无效的密钥")
     if not verify_totp(body.secret, body.code):
         raise HTTPException(status_code=400, detail="验证码错误，请重试")
-    _cfg().set("auth_totp_secret", body.secret)
+    with _write_auth() as db:
+        _lookup(db, _bearer_token(credentials))
+        _set_config(db, "auth_totp_secret", body.secret)
+        db.exec(delete(AdminSession))
     return {"ok": True}
 
 
-@router.post("/2fa/disable", dependencies=[Depends(require_auth)])
-def disable_2fa():
-    _cfg().set("auth_totp_secret", "")
+@router.post("/2fa/disable")
+def disable_2fa(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+    with _write_auth() as db:
+        _lookup(db, _bearer_token(credentials))
+        _set_config(db, "auth_totp_secret", "")
+        db.exec(delete(AdminSession))
     return {"ok": True}

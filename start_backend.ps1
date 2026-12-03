@@ -1,6 +1,6 @@
 param(
     [string]$EnvName = "any-auto-register",
-    [string]$BindHost = "0.0.0.0",
+    [string]$BindHost = "127.0.0.1",
     [int]$Port = 8000,
     [switch]$RestartExisting = $true
 )

@@ -36,6 +36,19 @@ class BatchDeleteRequest(BaseModel):
     ids: list[int]
 
 
+def _account_response(account: AccountModel) -> dict:
+    return account.model_dump(exclude={"password"})
+
+
+def _csv_value(value):
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return "'" + value
+    return value
+
+
 @router.get("")
 def list_accounts(
     platform: Optional[str] = None,
@@ -60,7 +73,7 @@ def list_accounts(
         q = q.where(AccountModel.created_at <= created_at_end)
     total = len(session.exec(q).all())
     items = session.exec(q.offset((page - 1) * page_size).limit(page_size)).all()
-    return {"total": total, "page": page, "items": items}
+    return {"total": total, "page": page, "items": [_account_response(item) for item in items]}
 
 
 @router.post("")
@@ -76,7 +89,7 @@ def create_account(body: AccountCreate, session: Session = Depends(get_session))
     session.add(acc)
     session.commit()
     session.refresh(acc)
-    return acc
+    return _account_response(acc)
 
 
 @router.get("/stats")
@@ -106,17 +119,17 @@ def export_accounts(
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["platform", "email", "password", "user_id", "region",
-                     "status", "cashier_url", "created_at"])
+    writer.writerow(["platform", "email", "region", "status", "created_at"])
     for acc in accounts:
-        writer.writerow([acc.platform, acc.email, acc.password, acc.user_id,
-                         acc.region, acc.status, acc.cashier_url,
-                         acc.created_at.strftime("%Y-%m-%d %H:%M:%S")])
+        writer.writerow([_csv_value(value) for value in (
+            acc.platform, acc.email, acc.region, acc.status,
+            acc.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+        )])
     output.seek(0)
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=accounts.csv"}
+        headers={"Content-Disposition": "attachment; filename=accounts.csv", "Cache-Control": "no-store"}
     )
 
 
@@ -199,7 +212,7 @@ def get_account(account_id: int, session: Session = Depends(get_session)):
     acc = session.get(AccountModel, account_id)
     if not acc:
         raise HTTPException(404, "账号不存在")
-    return acc
+    return _account_response(acc)
 
 
 @router.patch("/{account_id}")
@@ -218,7 +231,7 @@ def update_account(account_id: int, body: AccountUpdate,
     session.add(acc)
     session.commit()
     session.refresh(acc)
-    return acc
+    return _account_response(acc)
 
 
 @router.delete("/{account_id}")

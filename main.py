@@ -2,11 +2,10 @@
 import os
 import sys
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from fastapi import HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from core.db import init_db
 from core.registry import load_all
 from api.accounts import router as accounts_router
@@ -16,7 +15,7 @@ from api.proxies import router as proxies_router
 from api.config import router as config_router
 from api.actions import router as actions_router
 from api.integrations import router as integrations_router
-from api.auth import router as auth_router
+from api.auth import protect_admin_api, router as auth_router, safe_admin_validation_error
 from api.mail_imports import router as mail_imports_router
 from api.outlook import router as outlook_router
 from api.contribution import router as contribution_router
@@ -77,31 +76,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Account Manager", version="1.0.0", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
-    path = request.url.path
-    if path.startswith("/api/auth/") or not path.startswith("/api/"):
-        return await call_next(request)
-    from core.config_store import config_store as _cs
-    if not _cs.get("auth_password_hash", ""):
-        return await call_next(request)
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return JSONResponse({"detail": "未认证，请先登录"}, status_code=401)
-    try:
-        from api.auth import verify_token
-        verify_token(auth_header[7:])
-    except HTTPException as e:
-        return JSONResponse({"detail": e.detail}, status_code=e.status_code)
-    return await call_next(request)
-
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.middleware("http")(protect_admin_api)
+app.add_exception_handler(RequestValidationError, safe_admin_validation_error)
 
 app.include_router(accounts_router, prefix="/api")
 app.include_router(tasks_router, prefix="/api")
@@ -142,7 +118,7 @@ if os.path.isdir(_static_dir):
 if __name__ == "__main__":
     import uvicorn
 
-    host = os.getenv("HOST", "0.0.0.0")
+    host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
     reload_enabled = os.getenv("APP_RELOAD", "0").lower() in {"1", "true", "yes"}
     uvicorn.run("main:app", host=host, port=port, reload=reload_enabled)

@@ -4,7 +4,7 @@ setlocal
 set "ENV_NAME=%APP_CONDA_ENV%"
 if "%ENV_NAME%"=="" set "ENV_NAME=any-auto-register"
 set "HOST=%HOST%"
-if "%HOST%"=="" set "HOST=0.0.0.0"
+if "%HOST%"=="" set "HOST=127.0.0.1"
 set "PORT=%PORT%"
 if "%PORT%"=="" set "PORT=8000"
 set "RESTART_EXISTING=%RESTART_EXISTING%"

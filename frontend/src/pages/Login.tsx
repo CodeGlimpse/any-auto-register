@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
 import { setToken } from '@/lib/utils'
@@ -8,6 +8,11 @@ type Step = 'password' | '2fa'
 
 function LoginContent() {
   const { message } = App.useApp()
+  const [setupRequired, setSetupRequired] = useState(false)
+  useEffect(() => {
+    fetch('/api/auth/status').then(r => r.json())
+      .then(s => setSetupRequired(s.has_password === false)).catch(() => {})
+  }, [])
   const [step, setStep] = useState<Step>('password')
   const [tempToken, setTempToken] = useState('')
   const [loading, setLoading] = useState(false)
@@ -131,6 +136,13 @@ function LoginContent() {
           </div>
         }
       >
+        {setupRequired ? (
+          <Typography.Paragraph>
+            请在服务主机的项目目录运行
+            <Typography.Text code>python -m scripts.init_admin</Typography.Text>
+            初始化管理员密码（Docker 请见 README），然后刷新本页。
+          </Typography.Paragraph>
+        ) : (
         <Form layout="vertical" onFinish={handleLogin} requiredMark={false}>
           <Form.Item
             name="password"
@@ -145,6 +157,7 @@ function LoginContent() {
             </Button>
           </Form.Item>
         </Form>
+        )}
       </Card>
     </div>
   )

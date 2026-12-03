@@ -31,17 +31,11 @@ function ProtectedLayout() {
   const [ready, setReady] = useState(false)
 
   useEffect(() => {
-    fetch('/api/auth/status')
-      .then(r => r.json())
-      .then(s => {
-        const token = getToken()
-        if (s.has_password && !token) {
-          navigate('/login', { replace: true })
-        } else {
-          setReady(true)
-        }
-      })
-      .catch(() => setReady(true))
+    if (!getToken()) {
+      navigate('/login', { replace: true })
+      return
+    }
+    setReady(true)
   }, [])
 
   if (!ready) {
@@ -61,7 +55,8 @@ function AppContent() {
   )
   const [collapsed, setCollapsed] = useState(false)
   const [platforms, setPlatforms] = useState<{ key: string; label: string }[]>([])
-  const [hasPassword, setHasPassword] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState(false)
   const location = useLocation()
   const navigate = useNavigate()
 
@@ -75,16 +70,27 @@ function AppContent() {
   }, [themeMode])
 
   useEffect(() => {
-    fetch('/api/auth/status').then(r => r.json()).then(s => setHasPassword(s.has_password)).catch(() => {})
-  }, [])
-
-  useEffect(() => {
     apiFetch('/platforms')
       .then(d => setPlatforms((d || [])
         .filter((p: any) => !['tavily', 'cursor'].includes(p.name))
         .map((p: any) => ({ key: p.name, label: p.display_name }))))
       .catch(() => {})
   }, [])
+
+  const handleLogout = async () => {
+    setLoggingOut(true)
+    setLogoutError(false)
+    try {
+      await apiFetch('/auth/logout', { method: 'POST' })
+      clearToken()
+      navigate('/login', { replace: true })
+    } catch {
+      // A connection error does not confirm server-side revocation.
+      setLogoutError(true)
+    } finally {
+      setLoggingOut(false)
+    }
+  }
 
   const isLight = themeMode === 'light'
   const currentTheme = isLight ? lightTheme : darkTheme
@@ -211,21 +217,21 @@ function AppContent() {
             >
               {!collapsed && (isLight ? '亮色模式' : '暗色模式')}
             </Button>
-            {hasPassword && (
-              <Button
-                block
-                danger
-                icon={<LogoutOutlined />}
-                onClick={() => { clearToken(); navigate('/login') }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: collapsed ? 'center' : 'space-between',
-                }}
-              >
-                {!collapsed && '退出登录'}
-              </Button>
-            )}
+            <Button
+              block
+              danger
+              icon={<LogoutOutlined />}
+              onClick={handleLogout}
+              loading={loggingOut}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: collapsed ? 'center' : 'space-between',
+              }}
+            >
+              {!collapsed && '退出登录'}
+            </Button>
+            {logoutError && <span role="alert">未能确认退出，请稍后重试。</span>}
           </div>
         </Sider>
         <Content
