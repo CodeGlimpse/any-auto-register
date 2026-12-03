@@ -174,3 +174,34 @@ def test_validation_errors_do_not_echo_submitted_secrets(isolated_admin):
     assert response.headers["cache-control"] == "no-store"
     assert submitted not in response.text
     assert response.json()["detail"][0]["loc"] == ["body", "password"]
+
+
+def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_admin):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    secret = auth.generate_totp_secret()
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", secret)
+
+    def finish_login(pending):
+        code = auth._totp_at(secret, int(time.time()) // 30)
+        return client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
+
+    current = finish_login(log_in(client)["temp_token"]).json()["access_token"]
+    other = finish_login(log_in(client)["temp_token"]).json()["access_token"]
+    pending = log_in(client)["temp_token"]
+    route = "/api/auth/sessions/revoke-others"
+    confirmed = {"current_password": ADMIN_PW}
+    assert client.post(route, json=confirmed).status_code == 401
+    assert client.post(
+        route, json={"current_password": "synthetic-incorrect-password"}, headers=bearer(current),
+    ).status_code == 400
+    assert client.get("/api/accounts", headers=bearer(other)).status_code == 200
+    with Session(database) as db:
+        assert db.get(auth.AdminSession, auth._digest(pending)) is not None
+    assert client.post(route, json=confirmed, headers=bearer(current)).json() == {"ok": True}
+    assert client.post(route, json=confirmed, headers=bearer(current)).json() == {"ok": True}
+    assert client.get("/api/accounts", headers=bearer(other)).status_code == 401
+    assert finish_login(pending).status_code == 401
+    assert client.get("/api/accounts", headers=bearer(current)).status_code == 200
+    assert finish_login(log_in(client)["temp_token"]).status_code == 200

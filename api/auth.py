@@ -224,6 +224,10 @@ class TotpVerifyRequest(BaseModel):
     code: str = BodyField(max_length=6)
 
 
+class RevokeOtherSessionsRequest(BaseModel):
+    current_password: str = BodyField(max_length=1024)
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str = BodyField(max_length=1024)
     new_password: str = BodyField(max_length=1024)
@@ -281,6 +285,26 @@ def logout(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer
     token = _bearer_token(credentials)
     with _write_auth() as db:
         db.delete(_lookup(db, token))
+    return {"ok": True}
+
+
+@router.post("/sessions/revoke-others")
+def revoke_other_sessions(
+    body: RevokeOtherSessionsRequest,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+):
+    token = _bearer_token(credentials)
+    with Session(engine) as db:
+        _lookup(db, token)
+        stored = _config(db, "auth_password_hash")
+        if not _check_password(body.current_password, stored):
+            raise HTTPException(status_code=400, detail="当前密码错误")
+    with _write_auth() as db:
+        # Recheck under the same write lock used by issuance and rotation.
+        current = _lookup(db, token)
+        if _config(db, "auth_password_hash") != stored:
+            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+        db.exec(delete(AdminSession).where(AdminSession.digest != current.digest))
     return {"ok": True}
 
 

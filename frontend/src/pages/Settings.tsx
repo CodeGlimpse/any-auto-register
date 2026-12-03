@@ -1515,6 +1515,8 @@ function SecurityPanel() {
   const { message: msg } = App.useApp()
   const [status, setStatus] = useState<{ has_password: boolean; has_totp: boolean } | null>(null)
   const [loading, setLoading] = useState(false)
+  const [revokingSessions, setRevokingSessions] = useState(false)
+  const [sessionForm] = Form.useForm<{ current_password: string }>()
 
   const [pwForm] = Form.useForm()
   const [codeForm] = Form.useForm()
@@ -1553,6 +1555,22 @@ function SecurityPanel() {
       msg.error(e.message)
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleRevokeSessions = async (values: { current_password: string }) => {
+    setRevokingSessions(true)
+    try {
+      await apiFetch('/auth/sessions/revoke-others', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: values.current_password }),
+      })
+      msg.success('其他管理员会话和待验证登录已撤销')
+    } catch (error) {
+      msg.error(error instanceof Error ? error.message : '未能确认会话已撤销，请重试')
+    } finally {
+      sessionForm.resetFields()
+      setRevokingSessions(false)
     }
   }
 
@@ -1614,6 +1632,17 @@ function SecurityPanel() {
 
       {status?.has_password && (
         <>
+          <Card title="管理员会话">
+            <Typography.Paragraph type="secondary">
+              如忘记在其他设备退出，可撤销其他管理员会话和待完成的登录验证。当前会话保留，无需重新登录。
+            </Typography.Paragraph>
+            <Form form={sessionForm} layout="vertical" onFinish={handleRevokeSessions} requiredMark={false} style={{ maxWidth: 360 }}>
+              <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
+                <Input.Password autoComplete="current-password" />
+              </Form.Item>
+              <Button danger htmlType="submit" loading={revokingSessions}>撤销其他会话</Button>
+            </Form>
+          </Card>
           <Card title="修改密码">
             <Form form={pwForm} layout="vertical" onFinish={handleChangePassword} requiredMark={false} style={{ maxWidth: 360 }}>
               <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
