@@ -22,6 +22,11 @@ export async function apiFetch(path: string, opts?: RequestInit) {
     headers: { ...baseHeaders, ...(opts?.headers as Record<string, string> || {}) },
   })
   if (res.status === 401) {
+    // A login in this or another tab can replace the token while this
+    // request is pending. An older response must not clear that session.
+    if (getToken() !== token) {
+      throw new Error('登录状态已更新，请重试此操作')
+    }
     clearToken()
     if (window.location.pathname !== '/login') {
       window.location.href = '/login'
