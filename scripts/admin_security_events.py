@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 
 from sqlalchemy import inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from core.admin_security_events import AdminEventKind, AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events
@@ -25,6 +26,8 @@ def main() -> None:
             raise SystemExit("The updated administrator service has not initialized the audit table.")
         with Session(readonly) as db:
             events = recent_admin_events(db, args.limit)
+    except (OSError, SQLAlchemyError):
+        raise SystemExit("Cannot read the administrator audit history. Verify the configured SQLite database and audit schema.") from None
     finally:
         readonly.dispose()
     if not events:
@@ -34,12 +37,12 @@ def main() -> None:
         # Never echo a raw database event type if an invalid record was inserted.
         try:
             kind = AdminEventKind(event.kind).value
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             kind = "unknown"
         try:
             timestamp = datetime.fromisoformat(event.occurred_at)
             when = timestamp.astimezone(timezone.utc).isoformat(timespec="milliseconds") if timestamp.tzinfo else "unknown-time"
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             when = "unknown-time"
         print(f"{when}\t{kind}")
 

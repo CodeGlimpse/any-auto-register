@@ -198,3 +198,55 @@ def test_idle_timeout_check_uses_startup_validation_without_echoing_value(tmp_pa
         assert "admin_idle_timeout" not in filesystem
     finally:
         engine.dispose()
+
+
+def test_local_audit_cli_sanitizes_unreadable_database_error(tmp_path):
+    import subprocess
+    import sys
+
+    filename = tmp_path / "synthetic-private-audit-file.sqlite"
+    payload = b"synthetic wrong database content"
+    filename.write_bytes(payload)
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.admin_security_events"],
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{filename}"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1 and not result.stdout
+    assert "Verify the configured SQLite database and audit schema" in result.stderr
+    assert "Traceback" not in result.stderr and filename.name not in result.stderr
+    assert payload.decode() not in result.stderr
+    assert filename.read_bytes() == payload
+
+
+def test_local_audit_cli_keeps_neighbors_around_malformed_historical_record(tmp_path):
+    import sqlite3
+    import subprocess
+    import sys
+
+    filename = tmp_path / "synthetic-legacy-audit.sqlite"
+    connection = sqlite3.connect(filename)
+    with connection:
+        connection.execute("CREATE TABLE admin_security_events (id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, kind TEXT NOT NULL)")
+        connection.executemany("INSERT INTO admin_security_events VALUES (?, ?, ?)", [
+            (1, "2026-12-03T12:00:00+00:00", "login_completed"),
+            (2, b"synthetic invalid timestamp", b"synthetic invalid event"),
+            (3, "2026-12-03T12:01:00+00:00", "session_revoked"),
+        ])
+    connection.close()
+    original = filename.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.admin_security_events", "--limit", "3"],
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{filename}"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not result.stderr
+    assert result.stdout.splitlines() == [
+        "2026-12-03T12:01:00.000+00:00\tsession_revoked",
+        "unknown-time\tunknown",
+        "2026-12-03T12:00:00.000+00:00\tlogin_completed",
+    ]
+    assert filename.read_bytes() == original
