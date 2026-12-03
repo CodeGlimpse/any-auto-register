@@ -1679,7 +1679,7 @@ function SecurityPanel() {
             {status?.has_totp ? (
               <Space direction="vertical">
                 <Typography.Text type="secondary">
-                  登录时需输入 Google Authenticator / Authy 等 App 中的 6 位验证码。
+                  关闭时需要验证器中尚未使用的 6 位验证码；若刚登录，请等待新验证码。
                 </Typography.Text>
                 <Form form={disableTotpForm} name="admin_disable_totp" layout="vertical" onFinish={handleDisableTotp} requiredMark={false}>
                   <Form.Item name="current_password" label="当前管理员密码" rules={[{ required: true, message: '请输入当前密码' }]}>

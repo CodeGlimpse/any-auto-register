@@ -90,7 +90,7 @@ function LoginContent() {
               <SafetyCertificateOutlined style={{ fontSize: 28, color: '#6366f1', marginBottom: 8, display: 'block' }} />
               <div style={{ fontSize: 18, fontWeight: 700 }}>双因素验证</div>
               <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>
-                请输入验证器 App 中的 6 位验证码
+                请输入验证器 App 中新的 6 位验证码；若刚使用过，请等待刷新。
               </Typography.Text>
             </div>
           }

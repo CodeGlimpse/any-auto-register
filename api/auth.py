@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 from contextlib import contextmanager
@@ -29,6 +30,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 _bearer = HTTPBearer(auto_error=False)
 _MAX_TOTP_ATTEMPTS = 5
+_TOTP_HISTORY_STEPS = 20
+_TOTP_USE_STATE = 'auth_totp_use_state'
 _SESSION_TTL = 7 * 86400
 
 
@@ -273,15 +276,51 @@ def _totp_at(secret: str, counter: int) -> str:
     return str(code % 1_000_000).zfill(6)
 
 
-def verify_totp(secret: str, code: str) -> bool:
+def _matching_totp_steps(secret: str, code: str) -> set[int]:
     counter = int(time.time()) // 30
     user_code = str(code).strip()
     if not re.fullmatch(r"[0-9]{6}", user_code):
+        return set()
+    return {
+        step for step in range(max(0, counter - 1), counter + 2)
+        if hmac.compare_digest(_totp_at(secret, step), user_code)
+    }
+
+
+def _consume_totp_code(db: Session, secret: str, code: str) -> bool:
+    """Check and record one use inside the caller's serialized auth transaction."""
+    matching = _matching_totp_steps(secret, code)
+    if not matching:
         return False
-    for delta in (-1, 0, 1):
-        if hmac.compare_digest(_totp_at(secret, counter + delta), user_code):
-            return True
-    return False
+    fingerprint = _digest(secret.upper())
+    previous = db.get(ConfigItem, _TOTP_USE_STATE)
+    used: set[int] = set()
+    if previous is not None:
+        try:
+            state = json.loads(previous.value)
+            steps = state["steps"]
+            if (
+                not isinstance(state["factor"], str)
+                or not isinstance(steps, list)
+                or len(steps) > _TOTP_HISTORY_STEPS + 1
+                or any(type(step) is not int or step < 0 for step in steps)
+            ):
+                raise ValueError("invalid TOTP step state")
+            if hmac.compare_digest(state["factor"], fingerprint):
+                used = set(steps)
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(status_code=503, detail="双因素验证状态不可用，请检查本机服务") from None
+
+    floor = max(used) - _TOTP_HISTORY_STEPS if used else 0
+    if matching & used or min(matching) < floor:
+        return False
+    used.update(matching)
+    floor = max(used) - _TOTP_HISTORY_STEPS
+    _set_config(db, _TOTP_USE_STATE, json.dumps({
+        "factor": fingerprint,
+        "steps": sorted(step for step in used if step >= floor),
+    }, separators=(",", ":")))
+    return True
 
 
 # ── Schemas ────────────────────────────────────────────────────────────────────
@@ -350,7 +389,7 @@ def verify_totp_route(body: TotpVerifyRequest):
         secret = _config(db, "auth_totp_secret")
         if not secret:
             raise HTTPException(status_code=401, detail="登录验证已失效，请重新输入密码")
-        if verify_totp(secret, body.code):
+        if _consume_totp_code(db, secret, body.code):
             upgraded = pending.upgraded_hash
             db.delete(pending)
             if upgraded:
@@ -365,7 +404,7 @@ def verify_totp_route(body: TotpVerifyRequest):
     # Respond after committing; raising within the transaction rolls back a failed attempt.
     if remaining == 0:
         raise HTTPException(status_code=401, detail="验证码错误次数过多，请重新输入密码")
-    raise HTTPException(status_code=400, detail=f"验证码错误，还可尝试 {remaining} 次")
+    raise HTTPException(status_code=400, detail=f"验证码错误或已使用，请等待新验证码（还可尝试 {remaining} 次）")
 
 
 @router.post("/logout")
@@ -451,12 +490,12 @@ def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationC
     token = _bearer_token(credentials)
     if not re.fullmatch(r"[A-Z2-7]{32}", body.secret):
         raise HTTPException(status_code=400, detail="无效的密钥")
-    if not verify_totp(body.secret, body.code):
-        raise HTTPException(status_code=400, detail="验证码错误，请重试")
     stored = _reauthenticate_totp_change(token, body.current_password)
     with _write_auth() as db:
         if _recheck_totp_change(db, token, stored):
             raise HTTPException(status_code=409, detail="双因素认证已启用，不能直接替换")
+        if not _consume_totp_code(db, body.secret, body.code):
+            raise HTTPException(status_code=400, detail="验证码错误或已使用，请等待新验证码")
         _set_config(db, "auth_totp_secret", body.secret)
         db.exec(delete(AdminSession))
         record_admin_event(db, "totp_enabled")
@@ -471,8 +510,8 @@ def disable_2fa(body: ChangeTotpRequest, credentials: Optional[HTTPAuthorization
         secret = _recheck_totp_change(db, token, stored)
         if not secret:
             raise HTTPException(status_code=409, detail="双因素认证尚未启用")
-        if not verify_totp(secret, body.code):
-            raise HTTPException(status_code=400, detail="当前双因素验证码错误")
+        if not _consume_totp_code(db, secret, body.code):
+            raise HTTPException(status_code=400, detail="当前验证码错误或已使用，请等待新验证码")
         _set_config(db, "auth_totp_secret", "")
         db.exec(delete(AdminSession))
         record_admin_event(db, "totp_disabled")

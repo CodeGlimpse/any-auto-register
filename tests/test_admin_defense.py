@@ -176,7 +176,16 @@ def test_validation_errors_do_not_echo_submitted_secrets(isolated_admin):
     assert response.json()["detail"][0]["loc"] == ["body", "password"]
 
 
-def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_admin):
+@pytest.fixture()
+def admin_clock(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=1_800_000_000)
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: clock.now))
+    return clock
+
+
+def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_admin, admin_clock):
     client, database = isolated_admin
     auth.initialize_admin(ADMIN_PW)
     secret = auth.generate_totp_secret()
@@ -184,10 +193,11 @@ def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_
         auth._set_config(db, "auth_totp_secret", secret)
 
     def finish_login(pending):
-        code = auth._totp_at(secret, int(time.time()) // 30)
+        code = auth._totp_at(secret, int(admin_clock.now) // 30)
         return client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
 
     current = finish_login(log_in(client)["temp_token"]).json()["access_token"]
+    admin_clock.now += 30
     other = finish_login(log_in(client)["temp_token"]).json()["access_token"]
     pending = log_in(client)["temp_token"]
     route = "/api/auth/sessions/revoke-others"
@@ -204,10 +214,11 @@ def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_
     assert client.get("/api/accounts", headers=bearer(other)).status_code == 401
     assert finish_login(pending).status_code == 401
     assert client.get("/api/accounts", headers=bearer(current)).status_code == 200
+    admin_clock.now += 30
     assert finish_login(log_in(client)["temp_token"]).status_code == 200
 
 
-def test_security_trail_records_only_successful_admin_events(isolated_admin):
+def test_security_trail_records_only_successful_admin_events(isolated_admin, admin_clock):
     from datetime import datetime, timedelta
 
     from core.admin_security_events import recent_admin_events
@@ -217,14 +228,18 @@ def test_security_trail_records_only_successful_admin_events(isolated_admin):
     token = log_in(client)["access_token"]
     headers = bearer(token)
     secret = auth.generate_totp_secret()
-    code = auth._totp_at(secret, int(time.time()) // 30)
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
     assert client.post("/api/auth/2fa/enable", headers=headers, json={"secret": secret, "code": code, "current_password": ADMIN_PW}).status_code == 200
     assert client.post("/api/auth/login", json={"password": "synthetic-wrong"}).status_code == 401
+    admin_clock.now += 30
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
     pending = log_in(client)["temp_token"]
     result = client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
     assert result.status_code == 200
     current = bearer(result.json()["access_token"])
     assert client.post("/api/auth/sessions/revoke-others", headers=current, json={"current_password": ADMIN_PW}).status_code == 200
+    admin_clock.now += 30
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
     assert client.post("/api/auth/2fa/disable", headers=current, json={"current_password": ADMIN_PW, "code": code}).status_code == 200
     current = bearer(log_in(client)["access_token"])
     assert client.post("/api/auth/change-password", headers=current, json={
@@ -287,7 +302,7 @@ def test_audit_storage_error_rolls_back_session_revocation(isolated_admin, monke
     assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
 
 
-def test_local_session_revocation_preserves_credentials_and_revokes_pending(isolated_admin):
+def test_local_session_revocation_preserves_credentials_and_revokes_pending(isolated_admin, admin_clock):
     from core.admin_security_events import recent_admin_events
     from pathlib import Path
     from scripts.revoke_admin_sessions import revoke_all_local_sessions
@@ -298,7 +313,7 @@ def test_local_session_revocation_preserves_credentials_and_revokes_pending(isol
     with auth._write_auth() as db:
         auth._set_config(db, "auth_totp_secret", secret)
     saved = _read_config(database, "auth_password_hash")
-    code = auth._totp_at(secret, int(time.time()) // 30)
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
 
     def complete(temp_token):
         return client.post("/api/auth/verify-totp", json={"temp_token": temp_token, "code": code})
@@ -312,6 +327,8 @@ def test_local_session_revocation_preserves_credentials_and_revokes_pending(isol
     assert _read_config(database, "auth_totp_secret") == secret
     with Session(database) as db:
         assert recent_admin_events(db, 1)[0].kind == "all_sessions_revoked_local"
+    admin_clock.now += 30
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
     assert complete(log_in(client)["temp_token"]).status_code == 200
 
 
@@ -487,13 +504,13 @@ def test_idle_refresh_rechecks_concurrent_revocation_under_lock(isolated_admin, 
         assert db.get(auth.AdminSession, auth._digest(token)) is None
 
 
-def test_admin_factor_changes_require_reauthentication_and_existing_factor(isolated_admin):
+def test_admin_factor_changes_require_reauthentication_and_existing_factor(isolated_admin, admin_clock):
     client, database = isolated_admin
     auth.initialize_admin(ADMIN_PW)
     token = log_in(client)["access_token"]
     headers = bearer(token)
     secret = auth.generate_totp_secret()
-    counter = int(time.time()) // 30
+    counter = int(admin_clock.now) // 30
     code = auth._totp_at(secret, counter)
     enrollment = {"secret": secret, "code": code}
     assert client.post("/api/auth/2fa/enable", headers=headers, json=enrollment).status_code == 422
@@ -503,6 +520,9 @@ def test_admin_factor_changes_require_reauthentication_and_existing_factor(isola
     assert client.post("/api/auth/2fa/enable", headers=headers, json={
         **enrollment, "current_password": ADMIN_PW,
     }).status_code == 200
+    admin_clock.now += 30
+    counter = int(admin_clock.now) // 30
+    code = auth._totp_at(secret, counter)
     pending = log_in(client)["temp_token"]
     active = client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
     headers = bearer(active.json()["access_token"])
@@ -529,6 +549,8 @@ def test_admin_factor_changes_require_reauthentication_and_existing_factor(isola
     assert malformed.status_code == 422
     assert malformed.headers["cache-control"] == "no-store"
     assert malformed_value not in malformed.text
+    admin_clock.now += 30
+    code = auth._totp_at(secret, int(admin_clock.now) // 30)
     assert _read_config(database, "auth_totp_secret") == secret
     assert client.get("/api/accounts", headers=headers).status_code == 200
     assert client.post("/api/auth/2fa/disable", headers=headers, json={
@@ -563,3 +585,73 @@ def test_admin_factor_change_rechecks_session_after_concurrent_state_change(isol
     assert response.status_code == 401
     assert response.headers["cache-control"] == "no-store"
     assert _read_config(database, "auth_totp_secret") == competing
+
+
+def test_admin_totp_steps_are_single_use_across_local_transactions(isolated_admin, admin_clock):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", secret)
+    counter = admin_clock.now // 30
+    first = log_in(client)["temp_token"]
+    second = log_in(client)["temp_token"]
+    other = log_in(client)["temp_token"]
+
+    def finish(pending, step):
+        return client.post("/api/auth/verify-totp", json={
+            "temp_token": pending, "code": auth._totp_at(secret, step),
+        })
+
+    current = finish(first, counter + 1)
+    assert current.status_code == 200
+    database.dispose()  # next request reconnects; use state must come from SQLite
+    assert finish(second, counter + 1).status_code == 400
+    assert finish(other, counter - 1).status_code == 200  # valid unused lower adjacent step
+    assert finish(second, counter).status_code == 200  # not a per-account denial
+    assert client.post("/api/auth/2fa/disable", headers=bearer(current.json()["access_token"]), json={
+        "current_password": ADMIN_PW, "code": auth._totp_at(secret, counter + 1),
+    }).status_code == 400
+    assert _read_config(database, "auth_totp_secret") == secret
+
+
+def test_admin_totp_use_rolls_back_on_failed_auth_transaction(isolated_admin, admin_clock, monkeypatch):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", secret)
+    pending = log_in(client)["temp_token"]
+    body = {"temp_token": pending, "code": auth._totp_at(secret, admin_clock.now // 30)}
+
+    def fail_record(db, kind):
+        raise RuntimeError("synthetic transaction failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "record_admin_event", fail_record)
+        with pytest.raises(RuntimeError, match="synthetic transaction failure"):
+            client.post("/api/auth/verify-totp", json=body)
+    with Session(database) as db:
+        assert db.get(ConfigItem, auth._TOTP_USE_STATE) is None
+    assert client.post("/api/auth/verify-totp", json=body).status_code == 200
+
+
+def test_admin_totp_counter_history_stays_bounded_during_clock_correction(isolated_admin, admin_clock):
+    import json
+
+    _, database = isolated_admin
+    secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    original = admin_clock.now
+    for _ in range(auth._TOTP_HISTORY_STEPS + 5):
+        with auth._write_auth() as db:
+            assert auth._consume_totp_code(db, secret, auth._totp_at(secret, admin_clock.now // 30))
+        admin_clock.now += 30
+    current_state = json.loads(_read_config(database, auth._TOTP_USE_STATE))
+    assert len(current_state["steps"]) <= auth._TOTP_HISTORY_STEPS + 1
+    assert secret not in _read_config(database, auth._TOTP_USE_STATE)
+
+    with auth._write_auth() as db:
+        admin_clock.now = original
+        assert not auth._consume_totp_code(db, secret, auth._totp_at(secret, original // 30))
+        admin_clock.now = original + 60 * 30
+        assert auth._consume_totp_code(db, secret, auth._totp_at(secret, admin_clock.now // 30))
