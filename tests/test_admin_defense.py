@@ -285,3 +285,72 @@ def test_audit_storage_error_rolls_back_session_revocation(isolated_admin, monke
         with pytest.raises(RuntimeError, match="synthetic audit storage failure"):
             client.post("/api/auth/logout", headers=bearer(token))
     assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
+
+
+def test_local_session_revocation_preserves_credentials_and_revokes_pending(isolated_admin):
+    from core.admin_security_events import recent_admin_events
+    from pathlib import Path
+    from scripts.revoke_admin_sessions import revoke_all_local_sessions
+
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    secret = auth.generate_totp_secret()
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", secret)
+    saved = _read_config(database, "auth_password_hash")
+    code = auth._totp_at(secret, int(time.time()) // 30)
+
+    def complete(temp_token):
+        return client.post("/api/auth/verify-totp", json={"temp_token": temp_token, "code": code})
+
+    token = complete(log_in(client)["temp_token"]).json()["access_token"]
+    pending = log_in(client)["temp_token"]
+    assert revoke_all_local_sessions(Path(database.url.database)) == 2
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 401
+    assert complete(pending).status_code == 401
+    assert _read_config(database, "auth_password_hash") == saved
+    assert _read_config(database, "auth_totp_secret") == secret
+    with Session(database) as db:
+        assert recent_admin_events(db, 1)[0].kind == "all_sessions_revoked_local"
+    assert complete(log_in(client)["temp_token"]).status_code == 200
+
+
+def test_local_session_revocation_rolls_back_when_audit_unavailable(isolated_admin):
+    from core.admin_security_events import AdminSecurityEvent
+    from pathlib import Path
+    from sqlalchemy.exc import SQLAlchemyError
+    from scripts.revoke_admin_sessions import revoke_all_local_sessions
+
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    AdminSecurityEvent.__table__.drop(database)
+    with pytest.raises(SQLAlchemyError):
+        revoke_all_local_sessions(Path(database.url.database))
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 200
+
+
+def test_local_revocation_rejects_piped_confirmation_and_missing_file(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from scripts import revoke_admin_sessions as cli
+
+    filename = tmp_path / "missing.sqlite"
+    run = subprocess.run([sys.executable, "-m", "scripts.revoke_admin_sessions", "--database", str(filename)],
+                         input="REVOKE ALL ADMIN SESSIONS\n", text=True, capture_output=True)
+    assert run.returncode != 0 and "interactive local terminal" in run.stderr
+    assert not filename.exists()
+    with pytest.raises(FileNotFoundError):
+        cli.revoke_all_local_sessions(filename)
+    assert not filename.exists()
+
+    class Interactive:
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("sys.stdin", Interactive())
+    monkeypatch.setattr("sys.argv", ["revoke_admin_sessions", "--database", str(filename)])
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    with pytest.raises(SystemExit, match="Canceled"):
+        cli.main()
+    assert not filename.exists()

@@ -229,6 +229,10 @@ Docker Compose 部署请在运行中的容器内交互执行 `docker compose exe
 
 本机安全自检可运行 `python -m scripts.admin_security_check`（`--json` 输出便于巡检）。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_check`。命令只读检查管理员密码哈希类型、是否配置双因素、会话与审计表、当前终端的监听地址配置，以及 POSIX 下数据库主文件的权限位，不输出配置原值或数据库路径。退出码 `0` 表示检查项符合预期，`1` 表示有待核查项，`2` 表示数据库不可用。它不会验证实际监听端口、Nginx 反代、容器宿主机端口、SQLite 辅助文件或文件 ACL；Compose 内部监听所有接口并不代表宿主机已公开管理端口。当显示 `legacy_sha256` 时，已有管理员完成一次正常登录后会升级密码哈希。
 
+### 从本机紧急撤销所有管理员会话
+
+如果怀疑浏览器令牌泄漏，且无法使用网页安全设置，可在有权访问数据库的服务主机终端运行 `python -m scripts.revoke_admin_sessions --database /path/to/account_manager.db`。Compose 默认卷可在容器中用 `docker compose exec app python -m scripts.revoke_admin_sessions --database /runtime/account_manager.db`。请先确认文件是当前服务使用的数据库，并在交互式终端按提示输入 `REVOKE ALL ADMIN SESSIONS` 确认。命令不会创建数据库、不会修改密码或双因素设置，只撤销现有管理员会话和待验证登录，并写一条本机审计记录。正在处理的请求不能被追回，新的合法登录仍可建立会话；若怀疑密码也已泄漏，应另行更改密码。
+
 运行在主机上时默认只监听 `127.0.0.1`；Compose 在容器内部监听、宿主机仅发布 `127.0.0.1:8000`。自行使用 Docker 运行也应明确限制宿主机端口发布，例如 `-e HOST=0.0.0.0 -p 127.0.0.1:8000:8000`。不要直接公开管理端口。账号 CSV 只包含元数据；历史导出和已有数据库备份不受此更改影响，仍应作为敏感数据保护。
 
 

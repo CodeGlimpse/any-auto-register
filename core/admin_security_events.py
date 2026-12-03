@@ -13,6 +13,7 @@ class AdminEventKind(StrEnum):
     INITIALIZED = "admin_initialized"
     LOGIN_COMPLETED = "login_completed"
     SESSION_REVOKED = "session_revoked"
+    ALL_SESSIONS_REVOKED_LOCAL = "all_sessions_revoked_local"
     OTHER_SESSIONS_REVOKED = "other_sessions_revoked"
     PASSWORD_CHANGED = "password_changed"
     TOTP_ENABLED = "totp_enabled"
