@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
 import { setToken } from '@/lib/utils'
@@ -16,6 +16,14 @@ function LoginContent() {
   const [step, setStep] = useState<Step>('password')
   const [tempToken, setTempToken] = useState('')
   const [loading, setLoading] = useState(false)
+  const totpRequest = useRef<AbortController | null>(null)
+
+  useEffect(() => () => {
+    const pending = totpRequest.current
+    totpRequest.current = null
+    pending?.abort()
+  }, [])
+
 
   const handleLogin = async (values: { password: string }) => {
     setLoading(true)
@@ -41,15 +49,31 @@ function LoginContent() {
     }
   }
 
+  const returnToPassword = () => {
+    const pending = totpRequest.current
+    totpRequest.current = null
+    pending?.abort()
+    setLoading(false)
+    setTempToken('')
+    setStep('password')
+  }
+
   const handleTotp = async (values: { code: string }) => {
+    if (totpRequest.current) return
+    const request = new AbortController()
+    totpRequest.current = request
     setLoading(true)
     try {
       const res = await fetch('/api/auth/verify-totp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ temp_token: tempToken, code: values.code }),
+        signal: request.signal,
       })
       const data = await res.json()
+      // An already processed response can arrive after cancellation. It
+      // must not replace the newer challenge or install a browser session.
+      if (totpRequest.current !== request) return
       if (!res.ok) {
         if (res.status === 401) {
           setTempToken('')
@@ -59,10 +83,15 @@ function LoginContent() {
       }
       setToken(data.access_token)
       window.location.href = '/'
-    } catch (e: any) {
-      message.error(e.message)
+    } catch (error) {
+      if (totpRequest.current === request) {
+        message.error(error instanceof Error ? error.message : '验证失败')
+      }
     } finally {
-      setLoading(false)
+      if (totpRequest.current === request) {
+        totpRequest.current = null
+        setLoading(false)
+      }
     }
   }
 
@@ -118,7 +147,7 @@ function LoginContent() {
               </Button>
             </Form.Item>
             <div style={{ textAlign: 'center', marginTop: 12 }}>
-              <Button type="link" size="small" onClick={() => { setTempToken(''); setStep('password') }}>
+              <Button type="link" size="small" onClick={returnToPassword}>
                 返回密码登录
               </Button>
             </div>
