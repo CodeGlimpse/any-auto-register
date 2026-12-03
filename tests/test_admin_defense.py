@@ -218,14 +218,14 @@ def test_security_trail_records_only_successful_admin_events(isolated_admin):
     headers = bearer(token)
     secret = auth.generate_totp_secret()
     code = auth._totp_at(secret, int(time.time()) // 30)
-    assert client.post("/api/auth/2fa/enable", headers=headers, json={"secret": secret, "code": code}).status_code == 200
+    assert client.post("/api/auth/2fa/enable", headers=headers, json={"secret": secret, "code": code, "current_password": ADMIN_PW}).status_code == 200
     assert client.post("/api/auth/login", json={"password": "synthetic-wrong"}).status_code == 401
     pending = log_in(client)["temp_token"]
     result = client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
     assert result.status_code == 200
     current = bearer(result.json()["access_token"])
     assert client.post("/api/auth/sessions/revoke-others", headers=current, json={"current_password": ADMIN_PW}).status_code == 200
-    assert client.post("/api/auth/2fa/disable", headers=current).status_code == 200
+    assert client.post("/api/auth/2fa/disable", headers=current, json={"current_password": ADMIN_PW, "code": code}).status_code == 200
     current = bearer(log_in(client)["access_token"])
     assert client.post("/api/auth/change-password", headers=current, json={
         "current_password": ADMIN_PW, "new_password": CHANGED_PW,
@@ -485,3 +485,81 @@ def test_idle_refresh_rechecks_concurrent_revocation_under_lock(isolated_admin, 
     assert client.get("/api/accounts", headers=bearer(token)).status_code == 401
     with Session(database) as db:
         assert db.get(auth.AdminSession, auth._digest(token)) is None
+
+
+def test_admin_factor_changes_require_reauthentication_and_existing_factor(isolated_admin):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    headers = bearer(token)
+    secret = auth.generate_totp_secret()
+    counter = int(time.time()) // 30
+    code = auth._totp_at(secret, counter)
+    enrollment = {"secret": secret, "code": code}
+    assert client.post("/api/auth/2fa/enable", headers=headers, json=enrollment).status_code == 422
+    assert client.post("/api/auth/2fa/enable", headers=headers, json={
+        **enrollment, "current_password": "synthetic-wrong-password",
+    }).status_code == 400
+    assert client.post("/api/auth/2fa/enable", headers=headers, json={
+        **enrollment, "current_password": ADMIN_PW,
+    }).status_code == 200
+    pending = log_in(client)["temp_token"]
+    active = client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
+    headers = bearer(active.json()["access_token"])
+    assert client.post("/api/auth/2fa/disable", headers=headers).status_code == 422
+    replacement = auth.generate_totp_secret()
+    assert client.post("/api/auth/2fa/enable", headers=headers, json={
+        "secret": replacement, "code": auth._totp_at(replacement, counter), "current_password": ADMIN_PW,
+    }).status_code == 409
+    valid = {auth._totp_at(secret, counter + delta) for delta in range(-2, 3)}
+    wrong_code = next(f"{n:06d}" for n in range(10) if f"{n:06d}" not in valid)
+    assert client.post("/api/auth/2fa/disable", headers=headers, json={
+        "current_password": ADMIN_PW, "code": wrong_code,
+    }).status_code == 400
+    rejected = client.post("/api/auth/2fa/disable", headers=headers, json={
+        "current_password": "synthetic-wrong-password", "code": code,
+    })
+    assert rejected.status_code == 400
+    assert rejected.headers["cache-control"] == "no-store"
+    assert all(value not in rejected.text for value in ("synthetic-wrong-password", code, secret))
+    malformed_value = "synthetic-overlong-credential" * 50
+    malformed = client.post("/api/auth/2fa/disable", headers=headers, json={
+        "current_password": malformed_value, "code": code,
+    })
+    assert malformed.status_code == 422
+    assert malformed.headers["cache-control"] == "no-store"
+    assert malformed_value not in malformed.text
+    assert _read_config(database, "auth_totp_secret") == secret
+    assert client.get("/api/accounts", headers=headers).status_code == 200
+    assert client.post("/api/auth/2fa/disable", headers=headers, json={
+        "current_password": ADMIN_PW, "code": code,
+    }).status_code == 200
+    assert _read_config(database, "auth_totp_secret") == ""
+    assert client.get("/api/accounts", headers=headers).status_code == 401
+
+
+def test_admin_factor_change_rechecks_session_after_concurrent_state_change(isolated_admin, monkeypatch):
+    from contextlib import contextmanager
+
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    headers = bearer(log_in(client)["access_token"])
+    first, competing = auth.generate_totp_secret(), auth.generate_totp_secret()
+    old_write = auth._write_auth
+
+    @contextmanager
+    def interleaved_factor_change():
+        # Another legitimate writer completes its enrollment before the first
+        # request acquires the write lock. Its new factor must not be replaced.
+        with old_write() as db:
+            auth._set_config(db, "auth_totp_secret", competing)
+        with old_write() as db:
+            yield db
+
+    monkeypatch.setattr(auth, "_write_auth", interleaved_factor_change)
+    response = client.post("/api/auth/2fa/enable", headers=headers, json={
+        "secret": first, "code": auth._totp_at(first, int(time.time()) // 30), "current_password": ADMIN_PW,
+    })
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert _read_config(database, "auth_totp_secret") == competing

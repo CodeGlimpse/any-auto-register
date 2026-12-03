@@ -304,9 +304,13 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = BodyField(max_length=1024)
 
 
-class EnableTotpRequest(BaseModel):
-    secret: str
-    code: str
+class ChangeTotpRequest(BaseModel):
+    current_password: str = BodyField(max_length=1024)
+    code: str = BodyField(max_length=6)
+
+
+class EnableTotpRequest(ChangeTotpRequest):
+    secret: str = BodyField(max_length=32)
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -426,14 +430,33 @@ def setup_2fa():
     return {"secret": secret, "uri": totp_uri(secret)}
 
 
+def _reauthenticate_totp_change(token: str, password: str) -> str:
+    with Session(engine) as db:
+        _lookup(db, token)
+        stored = _config(db, "auth_password_hash")
+        if not _check_password(password, stored):
+            raise HTTPException(status_code=400, detail="当前密码错误")
+    return stored
+
+
+def _recheck_totp_change(db: Session, token: str, stored: str) -> str:
+    _lookup(db, token)
+    if _config(db, "auth_password_hash") != stored:
+        raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+    return _config(db, "auth_totp_secret")
+
+
 @router.post("/2fa/enable")
 def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+    token = _bearer_token(credentials)
     if not re.fullmatch(r"[A-Z2-7]{32}", body.secret):
         raise HTTPException(status_code=400, detail="无效的密钥")
     if not verify_totp(body.secret, body.code):
         raise HTTPException(status_code=400, detail="验证码错误，请重试")
+    stored = _reauthenticate_totp_change(token, body.current_password)
     with _write_auth() as db:
-        _lookup(db, _bearer_token(credentials))
+        if _recheck_totp_change(db, token, stored):
+            raise HTTPException(status_code=409, detail="双因素认证已启用，不能直接替换")
         _set_config(db, "auth_totp_secret", body.secret)
         db.exec(delete(AdminSession))
         record_admin_event(db, "totp_enabled")
@@ -441,9 +464,15 @@ def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationC
 
 
 @router.post("/2fa/disable")
-def disable_2fa(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+def disable_2fa(body: ChangeTotpRequest, credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
+    token = _bearer_token(credentials)
+    stored = _reauthenticate_totp_change(token, body.current_password)
     with _write_auth() as db:
-        _lookup(db, _bearer_token(credentials))
+        secret = _recheck_totp_change(db, token, stored)
+        if not secret:
+            raise HTTPException(status_code=409, detail="双因素认证尚未启用")
+        if not verify_totp(secret, body.code):
+            raise HTTPException(status_code=400, detail="当前双因素验证码错误")
         _set_config(db, "auth_totp_secret", "")
         db.exec(delete(AdminSession))
         record_admin_event(db, "totp_disabled")

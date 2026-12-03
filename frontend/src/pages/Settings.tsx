@@ -1520,6 +1520,7 @@ function SecurityPanel() {
 
   const [pwForm] = Form.useForm()
   const [codeForm] = Form.useForm()
+  const [disableTotpForm] = Form.useForm()
 
   const [totpSetupState, setTotpSetupState] = useState<TotpSetupState>('idle')
   const [totpSecret, setTotpSecret] = useState('')
@@ -1588,29 +1589,34 @@ function SecurityPanel() {
     }
   }
 
-  const handleEnableTotp = async (values: { code: string }) => {
+  const handleEnableTotp = async (values: { code: string; current_password: string }) => {
     setLoading(true)
     try {
       await apiFetch('/auth/2fa/enable', {
         method: 'POST',
-        body: JSON.stringify({ secret: totpSecret, code: values.code }),
+        body: JSON.stringify({ secret: totpSecret, code: values.code, current_password: values.current_password }),
       })
       returnToLogin()
     } catch (e: any) {
       msg.error(e.message)
     } finally {
+      codeForm.resetFields()
       setLoading(false)
     }
   }
 
-  const handleDisableTotp = async () => {
+  const handleDisableTotp = async (values: { code: string; current_password: string }) => {
     setLoading(true)
     try {
-      await apiFetch('/auth/2fa/disable', { method: 'POST' })
+      await apiFetch('/auth/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: values.code, current_password: values.current_password }),
+      })
       returnToLogin()
     } catch (e: any) {
       msg.error(e.message)
     } finally {
+      disableTotpForm.resetFields()
       setLoading(false)
     }
   }
@@ -1675,9 +1681,15 @@ function SecurityPanel() {
                 <Typography.Text type="secondary">
                   登录时需输入 Google Authenticator / Authy 等 App 中的 6 位验证码。
                 </Typography.Text>
-                <Button danger loading={loading} onClick={handleDisableTotp}>
-                  关闭双因素认证
-                </Button>
+                <Form form={disableTotpForm} layout="vertical" onFinish={handleDisableTotp} requiredMark={false}>
+                  <Form.Item name="current_password" label="当前管理员密码" rules={[{ required: true, message: '请输入当前密码' }]}>
+                    <Input.Password autoComplete="current-password" />
+                  </Form.Item>
+                  <Form.Item name="code" label="当前双因素验证码" rules={[{ required: true, pattern: /^[0-9]{6}$/, message: '请输入当前的 6 位验证码' }]}>
+                    <Input inputMode="numeric" maxLength={6} autoComplete="one-time-code" />
+                  </Form.Item>
+                  <Button danger loading={loading} htmlType="submit">关闭双因素认证</Button>
+                </Form>
               </Space>
             ) : totpSetupState === 'idle' ? (
               <Space direction="vertical">
@@ -1700,16 +1712,19 @@ function SecurityPanel() {
                     </Typography.Paragraph>
                   </div>
                 </div>
-                <Typography.Text strong>2. 输入 App 中显示的 6 位验证码以确认绑定</Typography.Text>
-                <Form form={codeForm} layout="inline" onFinish={handleEnableTotp}>
-                  <Form.Item name="code" rules={[{ required: true, message: '请输入验证码' }, { len: 6, message: '6 位数字' }]}>
-                    <Input placeholder="000000" maxLength={6} style={{ width: 140, letterSpacing: 4, textAlign: 'center' }} />
+                <Typography.Text strong>2. 输入管理员密码和新绑定验证器显示的 6 位验证码</Typography.Text>
+                <Form form={codeForm} layout="vertical" onFinish={handleEnableTotp} requiredMark={false}>
+                  <Form.Item name="current_password" label="当前管理员密码" rules={[{ required: true, message: '请输入当前密码' }]}>
+                    <Input.Password autoComplete="current-password" />
+                  </Form.Item>
+                  <Form.Item name="code" label="新双因素验证码" rules={[{ required: true, pattern: /^[0-9]{6}$/, message: '请输入新的 6 位验证码' }]}>
+                    <Input inputMode="numeric" maxLength={6} autoComplete="one-time-code" />
                   </Form.Item>
                   <Form.Item>
                     <Button type="primary" htmlType="submit" loading={loading}>确认启用</Button>
                   </Form.Item>
                   <Form.Item>
-                    <Button onClick={() => setTotpSetupState('idle')}>取消</Button>
+                    <Button onClick={() => { codeForm.resetFields(); setTotpSecret(''); setTotpUri(''); setTotpSetupState('idle') }}>取消</Button>
                   </Form.Item>
                 </Form>
               </Space>
