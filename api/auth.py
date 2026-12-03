@@ -16,7 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field as BodyField
-from sqlalchemy import delete, text
+from sqlalchemy import Column, Integer, delete, text
 from sqlmodel import Field, SQLModel, Session
 
 from core.admin_security_events import AdminSecurityEvent, record_admin_event
@@ -26,6 +26,7 @@ from core.config_store import ConfigItem, _get_env_fallback_value
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 _bearer = HTTPBearer(auto_error=False)
+_MAX_TOTP_ATTEMPTS = 5
 
 
 # Store only token digests; legacy JWTs have no matching session and are rejected.
@@ -36,6 +37,7 @@ class AdminSession(SQLModel, table=True):
     expires_at: float = Field(index=True)
     generation: str
     upgraded_hash: str = ""
+    failed_totp_attempts: int = Field(default=0, sa_column=Column(Integer, nullable=False, server_default=text("0")))
 
 
 @contextmanager
@@ -47,6 +49,14 @@ def _write_auth():
         db.exec(text("BEGIN IMMEDIATE"))
         yield db
         db.commit()
+
+
+def migrate_admin_session_attempts() -> None:
+    """Add the counter to upgraded local databases without changing existing sessions."""
+    with _write_auth() as db:
+        columns = {row["name"] for row in db.exec(text("PRAGMA table_info(admin_sessions)")).mappings()}
+        if "failed_totp_attempts" not in columns:
+            db.exec(text("ALTER TABLE admin_sessions ADD COLUMN failed_totp_attempts INTEGER NOT NULL DEFAULT 0"))
 
 
 def _config(db: Session, key: str) -> str:
@@ -192,6 +202,7 @@ def initialize_admin(password: str) -> None:
     digest = _hash_pw(password)
     ConfigItem.__table__.create(engine, checkfirst=True)
     AdminSession.__table__.create(engine, checkfirst=True)
+    migrate_admin_session_attempts()
     AdminSecurityEvent.__table__.create(engine, checkfirst=True)
     with _write_auth() as db:
         if _config(db, "auth_password_hash"):
@@ -287,17 +298,28 @@ def login(body: LoginRequest):
 
 @router.post("/verify-totp")
 def verify_totp_route(body: TotpVerifyRequest):
+    remaining = 0
     with _write_auth() as db:
         pending = _lookup(db, body.temp_token, "totp")
         secret = _config(db, "auth_totp_secret")
-        if not secret or not verify_totp(secret, body.code):
-            raise HTTPException(status_code=400, detail="验证码错误")
-        upgraded = pending.upgraded_hash
-        db.delete(pending)
-        if upgraded:
-            _set_config(db, "auth_password_hash", upgraded)
-        record_admin_event(db, "login_completed")
-        return {"access_token": _issue(db), "token_type": "bearer"}
+        if not secret:
+            raise HTTPException(status_code=401, detail="登录验证已失效，请重新输入密码")
+        if verify_totp(secret, body.code):
+            upgraded = pending.upgraded_hash
+            db.delete(pending)
+            if upgraded:
+                _set_config(db, "auth_password_hash", upgraded)
+            record_admin_event(db, "login_completed")
+            return {"access_token": _issue(db), "token_type": "bearer"}
+        pending.failed_totp_attempts += 1
+        remaining = max(0, _MAX_TOTP_ATTEMPTS - pending.failed_totp_attempts)
+        if remaining == 0:
+            db.delete(pending)
+
+    # Respond after committing; raising within the transaction rolls back a failed attempt.
+    if remaining == 0:
+        raise HTTPException(status_code=401, detail="验证码错误次数过多，请重新输入密码")
+    raise HTTPException(status_code=400, detail=f"验证码错误，还可尝试 {remaining} 次")
 
 
 @router.post("/logout")

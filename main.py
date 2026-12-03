@@ -15,7 +15,7 @@ from api.proxies import router as proxies_router
 from api.config import router as config_router
 from api.actions import router as actions_router
 from api.integrations import router as integrations_router
-from api.auth import protect_admin_api, router as auth_router, safe_admin_validation_error
+from api.auth import migrate_admin_session_attempts, protect_admin_api, router as auth_router, safe_admin_validation_error
 from api.mail_imports import router as mail_imports_router
 from api.outlook import router as outlook_router
 from api.contribution import router as contribution_router
@@ -58,6 +58,7 @@ def _print_runtime_info() -> None:
 async def lifespan(app: FastAPI):
     _print_runtime_info()
     init_db()
+    migrate_admin_session_attempts()
     load_all()
     print("[OK] 数据库初始化完成")
     from core.registry import list_platforms

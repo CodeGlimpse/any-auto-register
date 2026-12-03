@@ -354,3 +354,53 @@ def test_local_revocation_rejects_piped_confirmation_and_missing_file(tmp_path, 
     with pytest.raises(SystemExit, match="Canceled"):
         cli.main()
     assert not filename.exists()
+
+
+def test_admin_totp_attempts_persist_and_exhaust_only_that_challenge(isolated_admin):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    secret = auth.generate_totp_secret()
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", secret)
+    target = log_in(client)["temp_token"]
+    other = log_in(client)["temp_token"]
+    counter = int(time.time()) // 30
+    correct = auth._totp_at(secret, counter)
+    valid = {auth._totp_at(secret, counter + delta) for delta in range(-2, 3)}
+    wrong = next(f"{n:06d}" for n in range(10) if f"{n:06d}" not in valid)
+
+    def verify(temp_token, code):
+        return client.post("/api/auth/verify-totp", json={"temp_token": temp_token, "code": code})
+
+    for attempts in range(1, 5):
+        failed = verify(target, wrong)
+        assert failed.status_code == 400
+        with Session(database) as db:
+            assert db.get(auth.AdminSession, auth._digest(target)).failed_totp_attempts == attempts
+    assert verify(target, wrong).status_code == 401
+    assert verify(target, correct).status_code == 401
+    with Session(database) as db:
+        assert db.get(auth.AdminSession, auth._digest(target)) is None
+    assert verify(other, wrong).status_code == 400
+    accepted = verify(other, correct)
+    assert accepted.status_code == 200
+    assert client.get("/api/accounts", headers=bearer(accepted.json()["access_token"])).status_code == 200
+
+
+def test_admin_totp_attempt_migration_preserves_existing_rows(tmp_path, monkeypatch):
+    from sqlalchemy import text
+
+    database = create_engine(f"sqlite:///{tmp_path / 'legacy-admin-table.sqlite'}")
+    monkeypatch.setattr(auth, "engine", database)
+    with database.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE admin_sessions (digest TEXT PRIMARY KEY, purpose TEXT, expires_at REAL, generation TEXT, upgraded_hash TEXT)"
+        ))
+        connection.execute(text("INSERT INTO admin_sessions VALUES ('synthetic', 'session', 100, 'sample', '')"))
+    auth.migrate_admin_session_attempts()
+    auth.migrate_admin_session_attempts()
+    with Session(database) as db:
+        original = db.get(auth.AdminSession, "synthetic")
+        assert original.purpose == "session"
+        assert original.failed_totp_attempts == 0
+    database.dispose()

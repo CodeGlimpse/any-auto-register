@@ -50,7 +50,13 @@ function LoginContent() {
         body: JSON.stringify({ temp_token: tempToken, code: values.code }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || '验证失败')
+      if (!res.ok) {
+        if (res.status === 401) {
+          setTempToken('')
+          setStep('password')
+        }
+        throw new Error(data.detail || '验证失败')
+      }
       setToken(data.access_token)
       window.location.href = '/'
     } catch (e: any) {
@@ -112,7 +118,7 @@ function LoginContent() {
               </Button>
             </Form.Item>
             <div style={{ textAlign: 'center', marginTop: 12 }}>
-              <Button type="link" size="small" onClick={() => setStep('password')}>
+              <Button type="link" size="small" onClick={() => { setTempToken(''); setStep('password') }}>
                 返回密码登录
               </Button>
             </div>
