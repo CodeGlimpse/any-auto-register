@@ -10,7 +10,7 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
-from api.auth import AdminSession, _config, password_hash_scheme
+from api.auth import AdminSession, _config, admin_totp_configuration, password_hash_scheme
 from core.admin_security_events import AdminSecurityEvent
 from core.config_store import ConfigItem
 from core.db import engine
@@ -83,7 +83,7 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         if ConfigItem.__tablename__ in tables:
             with Session(readonly) as db:
                 results["password_hash"] = password_hash_scheme(_config(db, "auth_password_hash"))
-                results["totp"] = "configured" if _config(db, "auth_totp_secret") else "not_configured"
+                results["totp"] = admin_totp_configuration(_config(db, "auth_totp_secret"))
         else:
             results["password_hash"] = "unknown"
             results["totp"] = "unknown"

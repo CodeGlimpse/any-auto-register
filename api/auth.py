@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -276,6 +277,20 @@ def _totp_at(secret: str, counter: int) -> str:
     return str(code % 1_000_000).zfill(6)
 
 
+def admin_totp_configuration(secret: str) -> str:
+    """Report compatibility with the existing decoder without returning a seed."""
+    if not secret:
+        return "not_configured"
+    try:
+        return "configured" if base64.b32decode(secret.upper()) else "invalid_configuration"
+    except (binascii.Error, ValueError):
+        return "invalid_configuration"
+
+
+def _unusable_totp_configuration() -> HTTPException:
+    return HTTPException(status_code=503, detail="管理员双因素配置无效，请在服务主机运行安全自检")
+
+
 def _matching_totp_steps(secret: str, code: str) -> set[int]:
     counter = int(time.time()) // 30
     user_code = str(code).strip()
@@ -289,6 +304,8 @@ def _matching_totp_steps(secret: str, code: str) -> set[int]:
 
 def _consume_totp_code(db: Session, secret: str, code: str) -> bool:
     """Check and record one use inside the caller's serialized auth transaction."""
+    if admin_totp_configuration(secret) != "configured":
+        raise _unusable_totp_configuration()
     matching = _matching_totp_steps(secret, code)
     if not matching:
         return False
@@ -355,10 +372,15 @@ class EnableTotpRequest(ChangeTotpRequest):
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @router.get("/status")
-def auth_status():
+def auth_status(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
     with Session(engine) as db:
-        initialized = bool(_config(db, "auth_password_hash"))
-        return {"has_password": initialized, "has_totp": initialized and bool(_config(db, "auth_totp_secret"))}
+        result = {"has_password": bool(_config(db, "auth_password_hash"))}
+        # The public login page needs only the bootstrap flag. Factor settings
+        # belong to an authenticated admin session.
+        if credentials is not None:
+            _lookup(db, _bearer_token(credentials))
+            result["has_totp"] = bool(_config(db, "auth_totp_secret"))
+        return result
 
 
 @router.post("/login")
@@ -373,7 +395,10 @@ def login(body: LoginRequest):
     with _write_auth() as db:
         if _config(db, "auth_password_hash") != stored:
             raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
-        if _config(db, "auth_totp_secret"):
+        totp = admin_totp_configuration(_config(db, "auth_totp_secret"))
+        if totp == "invalid_configuration":
+            raise _unusable_totp_configuration()
+        if totp == "configured":
             return {"requires_2fa": True, "temp_token": _issue(db, "totp", upgraded)}
         if upgraded:
             _set_config(db, "auth_password_hash", upgraded)

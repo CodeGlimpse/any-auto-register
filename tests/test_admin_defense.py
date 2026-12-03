@@ -655,3 +655,55 @@ def test_admin_totp_counter_history_stays_bounded_during_clock_correction(isolat
         assert not auth._consume_totp_code(db, secret, auth._totp_at(secret, original // 30))
         admin_clock.now = original + 60 * 30
         assert auth._consume_totp_code(db, secret, auth._totp_at(secret, admin_clock.now // 30))
+
+
+def test_malformed_installed_admin_factor_fails_closed_without_disclosure(isolated_admin, monkeypatch):
+    from sqlmodel import select
+
+    from scripts import admin_security_check
+
+    client, database = isolated_admin
+    prior_hash, _ = _legacy_config(database)
+    sentinel = "synthetic malformed old factor"
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", sentinel)
+    monkeypatch.setattr(admin_security_check, "engine", database)
+    assert client.get("/api/auth/status").json() == {"has_password": True}
+    rejected = client.post("/api/auth/login", json={"password": "synthetic-incorrect"})
+    assert rejected.status_code == 401
+    failed = client.post("/api/auth/login", json={"password": ADMIN_PW})
+    assert failed.status_code == 503 and failed.headers["cache-control"] == "no-store"
+    assert failed.json() == {"detail": "管理员双因素配置无效，请在服务主机运行安全自检"}
+    assert ADMIN_PW not in failed.text and sentinel not in failed.text
+    assert _read_config(database, "auth_password_hash") == prior_hash
+    with Session(database) as db:
+        assert not db.exec(select(auth.AdminSession)).all()
+    checked, status = admin_security_check.collect_local_checks()
+    assert status == 1 and checked["totp"] == "invalid_configuration"
+    assert sentinel not in checked.values()
+
+
+def test_admin_factor_validation_does_not_reject_legacy_compatible_encoding():
+    assert auth.admin_totp_configuration("") == "not_configured"
+    assert auth.admin_totp_configuration("JBSWY3DPEHPK3PXP") == "configured"
+    assert auth.admin_totp_configuration("jbswy3dpehpk3pxp") == "configured"
+    assert auth.admin_totp_configuration("not base32") == "invalid_configuration"
+    assert auth.admin_totp_configuration("合成字符") == "invalid_configuration"
+
+def test_factor_status_is_limited_to_authenticated_admin(isolated_admin, admin_clock):
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    valid_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    with auth._write_auth() as db:
+        auth._set_config(db, "auth_totp_secret", valid_secret)
+    anonymous = client.get("/api/auth/status")
+    assert anonymous.json() == {"has_password": True}
+    invalid = client.get("/api/auth/status", headers=bearer("synthetic-invalid"))
+    assert invalid.status_code == 401 and "has_totp" not in invalid.json()
+    pending = log_in(client)["temp_token"]
+    response = client.post("/api/auth/verify-totp", json={
+        "temp_token": pending, "code": auth._totp_at(valid_secret, admin_clock.now // 30),
+    })
+    status = client.get("/api/auth/status", headers=bearer(response.json()["access_token"]))
+    assert status.json() == {"has_password": True, "has_totp": True}
+    assert status.headers["cache-control"] == "no-store"
