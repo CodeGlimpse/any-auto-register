@@ -79,3 +79,88 @@ def test_diagnostic_does_not_create_missing_database(tmp_path, monkeypatch):
     assert status == 2 and result["database"] == "unreadable"
     assert filename.read_text() == "synthetic incorrect sqlite contents"
     engine.dispose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Checks POSIX permissions only")
+def test_filesystem_check_flags_existing_wal_shm_and_parent_without_connecting(tmp_path, monkeypatch):
+    import sqlite3
+
+    parent = tmp_path / "synthetic-private-parent"
+    parent.mkdir()
+    filename = parent / "synthetic-private-name.sqlite"
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(check, "engine", engine)
+    original = check.open_admin_db_readonly
+
+    def forbid_connection(configured):
+        class NoConnection:
+            def connect(self):
+                raise AssertionError("filesystem-only mode must not connect to SQLite")
+
+            def dispose(self):
+                pass
+
+        path, dormant = original(configured)
+        dormant.dispose()
+        return path, NoConnection()
+
+    monkeypatch.setattr(check, "open_admin_db_readonly", forbid_connection)
+    previous = os.umask(0o022)
+    try:
+        with sqlite3.connect(filename) as connection:
+            assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+            connection.execute("CREATE TABLE fixture (value TEXT)")
+            connection.execute("INSERT INTO fixture VALUES ('synthetic fixture')")
+            filename.chmod(0o600)
+            parent.chmod(0o775)
+            results, status = check.collect_local_checks(filesystem_only=True)
+            assert status == 1
+            assert results == {
+                "db_file_mode": "owner_only",
+                "db_parent_mode": "group_or_other_writable",
+                "db_wal_mode": "group_or_other",
+                "db_shm_mode": "group_or_other",
+                "db_journal_mode": "not_present",
+            }
+            assert all(filename.name not in value and parent.name not in value for value in results.values())
+            assert (filename.stat().st_mode & 0o777) == 0o600
+            assert (parent.stat().st_mode & 0o777) == 0o775
+        connection.close()
+    finally:
+        os.umask(previous)
+        engine.dispose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Checks POSIX permissions only")
+def test_admin_check_does_not_open_sqlite_when_a_sidecar_is_a_symlink(tmp_path, monkeypatch):
+    filename = tmp_path / "database.sqlite"
+    filename.touch(mode=0o600)
+    target = tmp_path / "other-file"
+    target.write_text("synthetic")
+    sidecar = tmp_path / "database.sqlite-journal"
+    sidecar.symlink_to(target)
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(check, "engine", engine)
+    result, status = check.collect_local_checks()
+    assert result["db_journal_mode"] == "unexpected_file_type"
+    assert result["database"] == "not_opened" and status == 2
+    assert sidecar.is_symlink() and target.read_text() == "synthetic"
+    engine.dispose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Checks POSIX permissions only")
+def test_filesystem_check_includes_existing_rollback_journal(tmp_path, monkeypatch):
+    filename = tmp_path / "private.sqlite"
+    filename.touch(mode=0o600)
+    journal = tmp_path / "private.sqlite-journal"
+    journal.touch(mode=0o644)
+    journal.chmod(0o644)
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(check, "engine", engine)
+    try:
+        result, status = check.collect_local_checks(filesystem_only=True)
+        assert status == 1 and result["db_journal_mode"] == "group_or_other"
+        assert result["db_wal_mode"] == result["db_shm_mode"] == "not_present"
+        assert (journal.stat().st_mode & 0o777) == 0o644
+    finally:
+        engine.dispose()

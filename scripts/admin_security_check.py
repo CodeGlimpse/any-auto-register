@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import stat
+from pathlib import Path
 
 from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,19 +29,54 @@ def _bind_scope(host: str) -> str:
     return "loopback" if addr.is_loopback else "non_loopback"
 
 
-def collect_local_checks() -> tuple[dict[str, str], int]:
-    results = {"configured_bind": _bind_scope(os.environ.get("HOST", "127.0.0.1"))}
+def _file_mode(path: Path, *, optional: bool = False) -> str:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return "not_present" if optional else "unknown"
+    except OSError:
+        return "unknown"
+    if not stat.S_ISREG(mode):
+        return "unexpected_file_type"
+    return "group_or_other" if mode & 0o077 else "owner_only"
+
+
+def _filesystem_status(database: Path) -> dict[str, str]:
+    if os.name != "posix":
+        return dict.fromkeys(
+            ("db_file_mode", "db_parent_mode", "db_wal_mode", "db_shm_mode", "db_journal_mode"),
+            "not_checked",
+        )
+    try:
+        parent_mode = database.parent.stat().st_mode
+        parent_status = "group_or_other_writable" if parent_mode & 0o022 else "not_group_or_other_writable"
+    except OSError:
+        parent_status = "unknown"
+    return {
+        "db_file_mode": _file_mode(database),
+        "db_parent_mode": parent_status,
+        "db_wal_mode": _file_mode(database.with_name(database.name + "-wal"), optional=True),
+        "db_shm_mode": _file_mode(database.with_name(database.name + "-shm"), optional=True),
+        "db_journal_mode": _file_mode(database.with_name(database.name + "-journal"), optional=True),
+    }
+
+
+def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, str], int]:
+    results = {} if filesystem_only else {"configured_bind": _bind_scope(os.environ.get("HOST", "127.0.0.1"))}
     try:
         database, readonly = open_admin_db_readonly(engine)
     except (LocalAdminDatabaseError, OSError):
         return {**results, "database": "unavailable"}, 2
     try:
+        filesystem = _filesystem_status(database)
+        results.update(filesystem)
+        risky_modes = {"group_or_other", "group_or_other_writable", "unexpected_file_type", "unknown"}
+        filesystem_action = any(mode in risky_modes for mode in filesystem.values())
+        if filesystem_only:
+            return results, int(filesystem_action or os.name != "posix")
+        if "unexpected_file_type" in filesystem.values():
+            return {**results, "database": "not_opened"}, 2
         results["database"] = "read_only"
-        if os.name == "posix":
-            private = not (stat.S_IMODE(database.stat().st_mode) & 0o077)
-            results["db_file_mode"] = "owner_only" if private else "group_or_other"
-        else:
-            results["db_file_mode"] = "not_checked"
         tables = set(inspect(readonly).get_table_names())
         results["session_table"] = "present" if AdminSession.__tablename__ in tables else "missing"
         results["audit_table"] = "present" if AdminSecurityEvent.__tablename__ in tables else "missing"
@@ -58,7 +94,7 @@ def collect_local_checks() -> tuple[dict[str, str], int]:
 
     action = any((
         results["configured_bind"] != "loopback",
-        results["db_file_mode"] == "group_or_other",
+        filesystem_action,
         results["session_table"] != "present",
         results["audit_table"] != "present",
         results["password_hash"] != "pbkdf2_sha256",
@@ -70,14 +106,17 @@ def collect_local_checks() -> tuple[dict[str, str], int]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Output status labels only in JSON.")
+    parser.add_argument("--filesystem-only", action="store_true", help="Inspect POSIX file modes without connecting to SQLite.")
     args = parser.parse_args()
-    results, status = collect_local_checks()
+    results, status = collect_local_checks(filesystem_only=args.filesystem_only)
     if args.json:
         print(json.dumps(results, sort_keys=True))
     else:
         for key, value in results.items():
             print(f"{key}: {value}")
-        print("Configuration only: live sockets, container host ports, reverse proxies, and ACLs are not checked.")
+        print("POSIX mode metadata only: ACLs and higher ancestor directories are not checked.")
+        if not args.filesystem_only:
+            print("Configured bind only: live sockets, host container ports, and reverse proxies are not checked.")
     raise SystemExit(status)
 
 

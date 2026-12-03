@@ -231,7 +231,7 @@ Docker Compose 部署请在运行中的容器内交互执行 `docker compose exe
 
 在服务主机上使用同一 Python 环境和数据库，运行 `python -m scripts.admin_security_events --limit 20`。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_events --limit 20`。记录仅包括成功完成的管理员初始化、登录、会话撤销、密码和双因素设置变更，只存事件类型和 UTC 时间，不存密码、令牌、验证码、IP 或设备信息。记录自升级后开始，保留最近 200 条，不会补录历史，也不能替代独立的防篡改审计。
 
-本机安全自检可运行 `python -m scripts.admin_security_check`（`--json` 输出便于巡检）。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_check`。命令只读检查管理员密码哈希类型、是否配置双因素、会话与审计表、当前终端的监听地址配置，以及 POSIX 下数据库主文件的权限位，不输出配置原值或数据库路径。退出码 `0` 表示检查项符合预期，`1` 表示有待核查项，`2` 表示数据库不可用。它不会验证实际监听端口、Nginx 反代、容器宿主机端口、SQLite 辅助文件或文件 ACL；Compose 内部监听所有接口并不代表宿主机已公开管理端口。当显示 `legacy_sha256` 时，已有管理员完成一次正常登录后会升级密码哈希。
+本机安全自检可运行 `python -m scripts.admin_security_check`（`--json` 输出便于巡检）。Docker Compose 可在容器内运行 `docker compose exec app python -m scripts.admin_security_check`。命令只读检查管理员密码哈希类型、是否配置双因素、会话与审计表、当前终端的监听地址配置，以及 POSIX 下数据库主文件及现有 SQLite WAL、SHM、回滚日志的权限位，以及数据库所在目录是否允许组或其他用户写入，不输出配置原值或数据库路径。退出码 `0` 表示检查项符合预期，`1` 表示有待核查项，`2` 表示数据库不可用。它不会验证实际监听端口、Nginx 反代、容器宿主机端口、上层目录或文件 ACL；Compose 内部监听所有接口并不代表宿主机已公开管理端口。若仅检查文件权限，可用 `--filesystem-only`：只读取当前文件元数据，不连接 SQLite，不会触发 WAL 协调；未观察到的辅助文件会显示 `not_present`，Windows ACL 显示 `not_checked`。当显示 `legacy_sha256` 时，已有管理员完成一次正常登录后会升级密码哈希。
 
 ### 从本机紧急撤销所有管理员会话
 
