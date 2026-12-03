@@ -205,3 +205,83 @@ def test_revoke_other_sessions_requires_password_and_preserves_current(isolated_
     assert finish_login(pending).status_code == 401
     assert client.get("/api/accounts", headers=bearer(current)).status_code == 200
     assert finish_login(log_in(client)["temp_token"]).status_code == 200
+
+
+def test_security_trail_records_only_successful_admin_events(isolated_admin):
+    from datetime import datetime, timedelta
+
+    from core.admin_security_events import recent_admin_events
+
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    headers = bearer(token)
+    secret = auth.generate_totp_secret()
+    code = auth._totp_at(secret, int(time.time()) // 30)
+    assert client.post("/api/auth/2fa/enable", headers=headers, json={"secret": secret, "code": code}).status_code == 200
+    assert client.post("/api/auth/login", json={"password": "synthetic-wrong"}).status_code == 401
+    pending = log_in(client)["temp_token"]
+    result = client.post("/api/auth/verify-totp", json={"temp_token": pending, "code": code})
+    assert result.status_code == 200
+    current = bearer(result.json()["access_token"])
+    assert client.post("/api/auth/sessions/revoke-others", headers=current, json={"current_password": ADMIN_PW}).status_code == 200
+    assert client.post("/api/auth/2fa/disable", headers=current).status_code == 200
+    current = bearer(log_in(client)["access_token"])
+    assert client.post("/api/auth/change-password", headers=current, json={
+        "current_password": ADMIN_PW, "new_password": CHANGED_PW,
+    }).status_code == 200
+    assert client.post("/api/auth/logout", headers=bearer(log_in(client, CHANGED_PW)["access_token"])).status_code == 200
+    with Session(database) as db:
+        rows = recent_admin_events(db, 20)
+    assert [row.kind for row in reversed(rows)] == [
+        "admin_initialized", "login_completed", "totp_enabled", "login_completed",
+        "other_sessions_revoked", "totp_disabled", "login_completed", "password_changed",
+        "login_completed", "session_revoked",
+    ]
+    for row in rows:
+        assert set(row.model_dump()) == {"id", "kind", "occurred_at"}
+        assert datetime.fromisoformat(row.occurred_at).utcoffset() == timedelta(0)
+
+
+def test_security_trail_retention_and_local_read_only_cli(isolated_admin, monkeypatch, capsys):
+    from core.admin_security_events import (
+        AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events, record_admin_event,
+    )
+    from scripts import admin_security_events
+
+    _, database = isolated_admin
+    with Session(database) as db:
+        with pytest.raises(ValueError):
+            record_admin_event(db, "unlisted-event")
+        for _ in range(RETENTION_LIMIT + 1):
+            record_admin_event(db, "login_completed")
+        db.add(AdminSecurityEvent(occurred_at="synthetic-raw-timestamp", kind="synthetic-raw-event"))
+        record_admin_event(db, "session_revoked")
+        db.commit()
+    with Session(database) as db:
+        rows = recent_admin_events(db, RETENTION_LIMIT)
+        assert len(rows) == RETENTION_LIMIT
+        assert rows[0].id - rows[-1].id == RETENTION_LIMIT - 1
+    monkeypatch.setattr(admin_security_events, "engine", database)
+    monkeypatch.setattr("sys.argv", ["admin_security_events", "--limit", "2"])
+    admin_security_events.main()
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) == 2
+    assert "\tsession_revoked" in output
+    assert "unknown-time\tunknown" in output
+    assert "synthetic-raw" not in output
+
+
+def test_audit_storage_error_rolls_back_session_revocation(isolated_admin, monkeypatch):
+    client, _ = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+
+    def failed_write(db, kind):
+        raise RuntimeError("synthetic audit storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "record_admin_event", failed_write)
+        with pytest.raises(RuntimeError, match="synthetic audit storage failure"):
+            client.post("/api/auth/logout", headers=bearer(token))
+    assert client.get("/api/accounts", headers=bearer(token)).status_code == 200

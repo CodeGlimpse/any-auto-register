@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field as BodyField
 from sqlalchemy import delete, text
 from sqlmodel import Field, SQLModel, Session
 
+from core.admin_security_events import AdminSecurityEvent, record_admin_event
 from core.db import engine
 from core.config_store import ConfigItem, _get_env_fallback_value
 
@@ -176,10 +177,12 @@ def initialize_admin(password: str) -> None:
     digest = _hash_pw(password)
     ConfigItem.__table__.create(engine, checkfirst=True)
     AdminSession.__table__.create(engine, checkfirst=True)
+    AdminSecurityEvent.__table__.create(engine, checkfirst=True)
     with _write_auth() as db:
         if _config(db, "auth_password_hash"):
             raise ValueError("管理员已初始化，不会覆盖现有密码")
         _set_config(db, "auth_password_hash", digest)
+        record_admin_event(db, "admin_initialized")
 
 
 # ── TOTP (RFC 6238, stdlib only) ───────────────────────────────────────────────
@@ -263,6 +266,7 @@ def login(body: LoginRequest):
             return {"requires_2fa": True, "temp_token": _issue(db, "totp", upgraded)}
         if upgraded:
             _set_config(db, "auth_password_hash", upgraded)
+        record_admin_event(db, "login_completed")
         return {"requires_2fa": False, "access_token": _issue(db), "token_type": "bearer"}
 
 
@@ -277,6 +281,7 @@ def verify_totp_route(body: TotpVerifyRequest):
         db.delete(pending)
         if upgraded:
             _set_config(db, "auth_password_hash", upgraded)
+        record_admin_event(db, "login_completed")
         return {"access_token": _issue(db), "token_type": "bearer"}
 
 
@@ -285,6 +290,7 @@ def logout(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer
     token = _bearer_token(credentials)
     with _write_auth() as db:
         db.delete(_lookup(db, token))
+        record_admin_event(db, "session_revoked")
     return {"ok": True}
 
 
@@ -305,6 +311,7 @@ def revoke_other_sessions(
         if _config(db, "auth_password_hash") != stored:
             raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
         db.exec(delete(AdminSession).where(AdminSession.digest != current.digest))
+        record_admin_event(db, "other_sessions_revoked")
     return {"ok": True}
 
 
@@ -330,6 +337,7 @@ def change_password(
             raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
         _set_config(db, "auth_password_hash", replacement)
         db.exec(delete(AdminSession))
+        record_admin_event(db, "password_changed")
     return {"ok": True}
 
 
@@ -349,6 +357,7 @@ def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationC
         _lookup(db, _bearer_token(credentials))
         _set_config(db, "auth_totp_secret", body.secret)
         db.exec(delete(AdminSession))
+        record_admin_event(db, "totp_enabled")
     return {"ok": True}
 
 
@@ -358,4 +367,5 @@ def disable_2fa(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_b
         _lookup(db, _bearer_token(credentials))
         _set_config(db, "auth_totp_secret", "")
         db.exec(delete(AdminSession))
+        record_admin_event(db, "totp_disabled")
     return {"ok": True}
