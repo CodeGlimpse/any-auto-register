@@ -22,6 +22,7 @@ from sqlmodel import Field, SQLModel, Session
 
 from core.admin_security_events import AdminSecurityEvent, record_admin_event
 from core.db import engine
+from core.local_admin_db import ensure_private_sqlite_file
 from core.config_store import ConfigItem, _get_env_fallback_value
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -240,6 +241,7 @@ def initialize_admin(password: str) -> None:
     """Only exposed through the local CLI; never reset an existing admin."""
     _validate_new_password(password)
     digest = _hash_pw(password)
+    ensure_private_sqlite_file(engine)
     ConfigItem.__table__.create(engine, checkfirst=True)
     AdminSession.__table__.create(engine, checkfirst=True)
     migrate_admin_sessions()

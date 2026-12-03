@@ -237,6 +237,8 @@ Docker Compose 部署请在运行中的容器内交互执行 `docker compose exe
 
 如果怀疑浏览器令牌泄漏，且无法使用网页安全设置，可在有权访问数据库的服务主机终端运行 `python -m scripts.revoke_admin_sessions --database /path/to/account_manager.db`。Compose 默认卷可在容器中用 `docker compose exec app python -m scripts.revoke_admin_sessions --database /runtime/account_manager.db`。请先确认文件是当前服务使用的数据库，并在交互式终端按提示输入 `REVOKE ALL ADMIN SESSIONS` 确认。命令不会创建数据库、不会修改密码或双因素设置，只撤销现有管理员会话和待验证登录，并写一条本机审计记录。正在处理的请求不能被追回，新的合法登录仍可建立会话；若怀疑密码也已泄漏，应另行更改密码。
 
+在 Linux 和其他 POSIX 系统上，新建的普通 SQLite 数据库文件默认只允许所属用户读写（`0600`，包括 Compose 默认数据卷）。升级不会修改现有数据库或备份的权限，请用本机安全自检发现待处理项，再由主机管理员核对运行账号、共享权限及相关 SQLite 辅助文件。Windows 使用 ACL，自定义 SQLite URI 的权限由部署方管理。
+
 运行在主机上时默认只监听 `127.0.0.1`；Compose 在容器内部监听、宿主机仅发布 `127.0.0.1:8000`。自行使用 Docker 运行也应明确限制宿主机端口发布，例如 `-e HOST=0.0.0.0 -p 127.0.0.1:8000:8000`。不要直接公开管理端口。账号 CSV 只包含元数据；历史导出和已有数据库备份不受此更改影响，仍应作为敏感数据保护。
 
 

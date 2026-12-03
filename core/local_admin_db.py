@@ -1,4 +1,6 @@
-"""Read-only SQLite access for host-local administrator commands."""
+"""Local SQLite file helpers for administrator state."""
+import os
+import stat
 import sqlite3
 from pathlib import Path
 
@@ -24,3 +26,39 @@ def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
         "sqlite://", creator=lambda: sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
     )
     return database, readonly
+
+
+def ensure_private_sqlite_file(engine: Engine) -> None:
+    """Precreate ordinary on-disk SQLite files owner-only on POSIX.
+
+    Existing data and file modes are never changed. The container's existing
+    database symlink is intentionally resolved to its volume destination.
+    Windows ACLs and explicit SQLite URI configurations are administrator-managed.
+    """
+    name = engine.url.database
+    if (
+        os.name != "posix" or engine.dialect.name != "sqlite" or not name
+        or name == ":memory:" or str(engine.url.query.get("uri", "")).lower() in {"true", "1", "yes", "on"}
+    ):
+        return
+    try:
+        path = Path(name).resolve(strict=False)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        # No permission changes to installed files. Refuse unexpected final
+        # objects rather than asking SQLite to open a device, FIFO or directory.
+        try:
+            mode = path.lstat().st_mode
+        except OSError:
+            raise LocalAdminDatabaseError("Cannot verify the configured SQLite file.") from None
+        if not stat.S_ISREG(mode):
+            raise LocalAdminDatabaseError("The configured SQLite database must resolve to a regular file.")
+        return
+    except (OSError, RuntimeError):
+        raise LocalAdminDatabaseError("Cannot privately create the configured SQLite file.") from None
+    try:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise LocalAdminDatabaseError("New SQLite file is not a private regular file.")
+    finally:
+        os.close(fd)

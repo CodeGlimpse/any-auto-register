@@ -6,7 +6,6 @@ RUNTIME_DIR="${APP_RUNTIME_DIR:-/runtime}"
 
 mkdir -p "${RUNTIME_DIR}" "${RUNTIME_DIR}/logs" "${RUNTIME_DIR}/smstome_used"
 touch \
-  "${RUNTIME_DIR}/account_manager.db" \
   "${RUNTIME_DIR}/smstome_all_numbers.txt" \
   "${RUNTIME_DIR}/smstome_uk_deep_numbers.txt" \
   "${RUNTIME_DIR}/logs/solver.log"

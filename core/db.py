@@ -5,6 +5,8 @@ from typing import Optional
 from sqlmodel import Field, SQLModel, create_engine, Session, select
 import json
 
+from core.local_admin_db import ensure_private_sqlite_file
+
 
 def _utcnow():
     return datetime.now(timezone.utc)
@@ -162,6 +164,7 @@ def _migrate_outlook_accounts_schema() -> None:
 
 
 def init_db():
+    ensure_private_sqlite_file(engine)
     SQLModel.metadata.create_all(engine)
     _migrate_outlook_accounts_schema()
 
