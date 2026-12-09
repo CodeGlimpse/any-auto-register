@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import warnings
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 
 @pytest.fixture
@@ -97,3 +98,42 @@ def test_canceling_a_hidden_prompt_never_initializes(admin_cli, monkeypatch, abo
     assert prompt.call_count == prompt_number
     stdin.readline.assert_not_called()
     initialize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "persistence_error",
+    [
+        OSError("synthetic-private-location"),
+        OperationalError(
+            "synthetic admin write",
+            {"digest": "synthetic-derived-digest"},
+            OSError("synthetic-private-location"),
+        ),
+    ],
+    ids=["filesystem", "sqlalchemy"],
+)
+def test_persistence_failure_hides_internal_details(admin_cli, monkeypatch, capsys, persistence_error):
+    module, _, initialize = admin_cli
+    synthetic_password = "synthetic-admin-only-input"
+    monkeypatch.setattr(module, "getpass", Mock(return_value=synthetic_password))
+    initialize.side_effect = persistence_error
+    with pytest.raises((SystemExit, OSError, OperationalError)) as caught:
+        module.main()
+    assert isinstance(caught.value, SystemExit)
+    assert caught.value.__suppress_context__
+    detail = str(caught.value)
+    assert "Unable to confirm administrator initialization." in detail
+    assert "write access" in detail and "administrator schema" in detail
+    assert "synthetic" not in detail
+    assert "Management password initialized." not in capsys.readouterr().out
+    initialize.assert_called_once_with(synthetic_password)
+
+
+def test_existing_initialized_refusal_remains_actionable(admin_cli, monkeypatch, capsys):
+    module, _, initialize = admin_cli
+    monkeypatch.setattr(module, "getpass", Mock(return_value="synthetic-admin-only-input"))
+    initialize.side_effect = ValueError("Administrator password is already initialized.")
+    with pytest.raises(SystemExit, match="Administrator password is already initialized."):
+        module.main()
+    assert capsys.readouterr().out == ""
+    initialize.assert_called_once()

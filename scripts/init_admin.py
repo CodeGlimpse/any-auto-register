@@ -3,6 +3,8 @@ from getpass import GetPassWarning, getpass
 import sys
 import warnings
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from api.auth import initialize_admin
 
 
@@ -24,6 +26,11 @@ def main() -> None:
         raise SystemExit("Passwords do not match.")
     try:
         initialize_admin(password)
+    except (OSError, SQLAlchemyError):
+        raise SystemExit(
+            "Unable to confirm administrator initialization. Verify the application "
+            "database configuration, write access, and administrator schema before retrying."
+        ) from None
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     print("Management password initialized.")
