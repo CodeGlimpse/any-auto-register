@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import type { InputRef } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
+import { parseAdminLoginReceipt } from '@/lib/adminLoginReceipt'
 import { setToken } from '@/lib/utils'
 import { darkTheme } from '@/theme'
 
@@ -42,17 +43,22 @@ function LoginContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: values.password }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || '登录失败')
-      if (data.requires_2fa) {
-        setTempToken(data.temp_token)
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        const detail = typeof data?.detail === 'string' ? data.detail : ''
+        throw new Error(detail || '暂时无法登录，请稍后重试')
+      }
+      const receipt = parseAdminLoginReceipt(data)
+      if (!receipt) throw new Error('登录响应不完整，请稍后重试')
+      if (receipt.step === '2fa') {
+        setTempToken(receipt.tempToken)
         setStep('2fa')
       } else {
-        setToken(data.access_token)
+        setToken(receipt.accessToken)
         window.location.href = '/'
       }
-    } catch (e: any) {
-      message.error(e.message)
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '登录失败')
     } finally {
       setLoading(false)
     }
