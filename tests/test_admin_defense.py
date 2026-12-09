@@ -743,3 +743,34 @@ def test_nontext_stored_factor_denies_admin_auth_without_exposing_it(
         assert [(row.digest, row.purpose) for row in db.exec(select(auth.AdminSession))] == sessions_before
         assert [row.kind for row in db.exec(select(auth.AdminSecurityEvent))] == events_before
         assert db.get(ConfigItem, "auth_totp_secret").value == malformed_factor
+
+
+@pytest.mark.parametrize("malformed_verifier", (b"synthetic-legacy-verifier-blob", b""))
+def test_nontext_password_verifier_is_not_a_bootstrap_state(isolated_admin, malformed_verifier):
+    from sqlmodel import select
+
+    client, database = isolated_admin
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO configs (key, value) VALUES (?, ?)",
+            ("auth_password_hash", malformed_verifier),
+        )
+
+    local = TestClient(client.app, raise_server_exceptions=False)
+    status = local.get("/api/auth/status")
+    attempt = local.post("/api/auth/login", json={"password": ADMIN_PW})
+    before = _read_config(database, "auth_password_hash")
+    with pytest.raises(ValueError, match="不会覆盖现有密码"):
+        auth.initialize_admin(CHANGED_PW)
+
+    assert status.status_code == 200 and status.json() == {"has_password": True}
+    assert attempt.status_code == 401 and set(attempt.json()) == {"detail"}
+    assert attempt.headers["cache-control"] == status.headers["cache-control"] == "no-store"
+    assert all(value not in attempt.text + status.text for value in (
+        ADMIN_PW, "synthetic-legacy-verifier-blob", "Traceback",
+    ))
+    assert before == malformed_verifier == _read_config(database, "auth_password_hash")
+    assert auth.password_hash_scheme(before) == "unsupported"
+    with Session(database) as db:
+        assert not list(db.exec(select(auth.AdminSession)))
+        assert not list(db.exec(select(auth.AdminSecurityEvent)))

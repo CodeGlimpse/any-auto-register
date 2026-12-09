@@ -219,9 +219,17 @@ _LEGACY_HASH = re.compile(r"[0-9a-f]{64}")
 _PBKDF2_HASH = re.compile(rf"pbkdf2_sha256\${_PBKDF2_ROUNDS}\$([0-9a-f]{{32}})\$([0-9a-f]{{64}})")
 
 
-def password_hash_scheme(stored: str) -> str:
+def _password_is_uninitialized(stored: object) -> bool:
+    # Only the text absence marker means bootstrap. SQLite can retain a
+    # malformed value, including an empty BLOB, in the installed database.
+    return isinstance(stored, str) and stored == ""
+
+
+def password_hash_scheme(stored: object) -> str:
     """Classify the verifier without returning it."""
-    if not stored:
+    if not isinstance(stored, str):
+        return "unsupported"
+    if _password_is_uninitialized(stored):
         return "not_configured"
     if _LEGACY_HASH.fullmatch(stored):
         return "legacy_sha256"
@@ -230,7 +238,9 @@ def password_hash_scheme(stored: str) -> str:
     return "unsupported"
 
 
-def _check_password(password: str, stored: str) -> bool:
+def _check_password(password: str, stored: object) -> bool:
+    if not isinstance(stored, str):
+        return False
     if _LEGACY_HASH.fullmatch(stored):
         return hmac.compare_digest(_digest(password), stored)
     match = _PBKDF2_HASH.fullmatch(stored)
@@ -256,7 +266,7 @@ def initialize_admin(password: str) -> None:
     migrate_admin_sessions()
     AdminSecurityEvent.__table__.create(engine, checkfirst=True)
     with _write_auth() as db:
-        if _config(db, "auth_password_hash"):
+        if not _password_is_uninitialized(_config(db, "auth_password_hash")):
             raise ValueError("管理员已初始化，不会覆盖现有密码")
         _set_config(db, "auth_password_hash", digest)
         record_admin_event(db, "admin_initialized")
@@ -381,7 +391,7 @@ class EnableTotpRequest(ChangeTotpRequest):
 @router.get("/status")
 def auth_status(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
     with Session(engine) as db:
-        result = {"has_password": bool(_config(db, "auth_password_hash"))}
+        result = {"has_password": not _password_is_uninitialized(_config(db, "auth_password_hash"))}
         # The public login page needs only the bootstrap flag. Factor settings
         # belong to an authenticated admin session.
         if credentials is not None:
@@ -394,7 +404,7 @@ def auth_status(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_b
 def login(body: LoginRequest):
     with Session(engine) as db:
         stored = _config(db, "auth_password_hash")
-        if not stored:
+        if _password_is_uninitialized(stored):
             raise HTTPException(status_code=403, detail="请先在运行主机上初始化管理员")
         if not _check_password(body.password, stored):
             raise HTTPException(status_code=401, detail="密码错误")
