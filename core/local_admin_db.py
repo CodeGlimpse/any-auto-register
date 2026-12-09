@@ -4,12 +4,18 @@ import stat
 import sqlite3
 from pathlib import Path
 
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlmodel import create_engine
 
 
 class LocalAdminDatabaseError(ValueError):
     """Safe configuration error that does not expose a database URL or path."""
+
+
+def configured_backend_is_sqlite() -> bool:
+    """Check the local CLI configuration without loading a database driver."""
+    configured = os.environ.get("DATABASE_URL")
+    return configured is None or make_url(configured).get_backend_name() == "sqlite"
 
 
 def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:

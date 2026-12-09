@@ -7,9 +7,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from core.admin_security_events import AdminEventKind, AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events
-from core.local_admin_db import LocalAdminDatabaseError, open_admin_db_readonly
+from core.local_admin_db import LocalAdminDatabaseError, configured_backend_is_sqlite, open_admin_db_readonly
 
 try:
+    if not configured_backend_is_sqlite():
+        raise LocalAdminDatabaseError("The local admin command requires an on-disk SQLite database.")
     from core.db import engine
 except (SQLAlchemyError, ValueError):
     # Invalid configuration can fail before SQLite is opened.
