@@ -1724,7 +1724,7 @@ function SecurityPanel() {
                     <Button type="primary" htmlType="submit" loading={loading}>确认启用</Button>
                   </Form.Item>
                   <Form.Item>
-                    <Button onClick={() => { codeForm.resetFields(); setTotpSecret(''); setTotpUri(''); setTotpSetupState('idle') }}>取消</Button>
+                    <Button disabled={loading} onClick={() => { if (loading) return; codeForm.resetFields(); setTotpSecret(''); setTotpUri(''); setTotpSetupState('idle') }}>取消</Button>
                   </Form.Item>
                 </Form>
               </Space>
