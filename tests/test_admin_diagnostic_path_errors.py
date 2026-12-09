@@ -213,3 +213,92 @@ runpy.run_module(sys.argv[0], run_name='__main__')
         assert not result.stdout
     assert {path: path.read_bytes() for path in before} == before
     assert set(tmp_path.iterdir()) == set(before)
+
+
+def _run_wal_operator_check(path, module, args):
+    env = {
+        "DATABASE_URL": f"sqlite:///{path.as_posix()}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **{key: os.environ[key] for key in ("PATH", "SystemRoot", "PYTHONPATH") if key in os.environ},
+    }
+    return subprocess.run(
+        [sys.executable, "-m", module, *args],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
+def _add_wal_fixture_event(db):
+    db.execute("CREATE TABLE admin_security_events (id INTEGER PRIMARY KEY, occurred_at TEXT, kind TEXT)")
+    db.execute("INSERT INTO admin_security_events VALUES (?, ?, ?)", (1, "2026-01-01T00:00:00+00:00", "admin_initialized"))
+    db.commit()
+
+
+@pytest.mark.parametrize(
+    "module, args, expected",
+    [
+        ("scripts.admin_security_check", ["--json"], 2),
+        ("scripts.admin_security_check", [], 2),
+        ("scripts.admin_security_events", [], 1),
+        ("scripts.admin_security_check", ["--json", "--filesystem-only"], None),
+    ],
+)
+def test_closed_wal_diagnostics_do_not_create_missing_files(tmp_path, module, args, expected):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "synthetic-private-wal.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        _add_wal_fixture_event(db)
+    path.chmod(0o600)
+    assert set(tmp_path.iterdir()) == {path}
+    content = path.read_bytes()
+
+    result = _run_wal_operator_check(path, module, args)
+
+    assert set(tmp_path.iterdir()) == {path}
+    assert path.read_bytes() == content
+    out = result.stdout + result.stderr
+    assert not any(raw in out for raw in ("Traceback", path.name, "admin_initialized"))
+    if expected is None:
+        assert result.returncode == (0 if os.name == "posix" else 1)
+        report = json.loads(result.stdout)
+        assert "database" not in report
+        assert report["db_wal_mode"] == ("not_present" if os.name == "posix" else "not_checked")
+    else:
+        assert result.returncode == expected
+        if "--json" in args:
+            assert json.loads(result.stdout)["database"] == "wal_sidecars_unavailable"
+        else:
+            assert "WAL companion files" in out
+
+
+def test_active_wal_audit_reads_uncheckpointed_event_with_existing_sidecars(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "synthetic-active-wal.sqlite"
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        _add_wal_fixture_event(db)
+        assert path.is_file() and wal.is_file() and shm.is_file()
+        before = {file: file.read_bytes() for file in (path, wal)}
+
+        audit = _run_wal_operator_check(path, "scripts.admin_security_events", [])
+        check = _run_wal_operator_check(path, "scripts.admin_security_check", ["--json"])
+
+        assert audit.returncode == 0 and not audit.stderr
+        assert audit.stdout.strip() == "2026-01-01T00:00:00.000+00:00\tadmin_initialized"
+        assert path.name not in audit.stdout
+        assert check.returncode == 1 and not check.stderr
+        report = json.loads(check.stdout)
+        assert report["database"] == "read_only" and report["audit_table"] == "present"
+        assert set(tmp_path.iterdir()) == {path, wal, shm}
+        assert {file: file.read_bytes() for file in before} == before

@@ -17,6 +17,40 @@ class UnsupportedAdminSQLiteURIError(LocalAdminDatabaseError):
     """An explicit SQLite URI has connection semantics these checks cannot preserve."""
 
 
+class UnavailableAdminSQLiteWALSidecarsError(LocalAdminDatabaseError):
+    """The WAL companions cannot be confirmed as existing regular files."""
+
+    def __init__(self) -> None:
+        super().__init__("SQLite WAL companion files are missing or unavailable; database contents were not checked.")
+
+
+def _connect_admin_readonly(database: Path) -> sqlite3.Connection:
+    # Check just the SQLite file header (versions at offsets 18 and 19).
+    # mode=ro protects the main database but can create WAL/SHM sidecars.
+    # Do not opt into immutable mode: it can miss changes in a live database.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(database, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LocalAdminDatabaseError("Cannot access the configured SQLite file.")
+            header = os.read(fd, 20)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise LocalAdminDatabaseError("Cannot access the configured SQLite file.") from None
+    if header.startswith(b"SQLite format 3\0") and header[18:20] == b"\x02\x02":
+        for suffix in ("-wal", "-shm"):
+            try:
+                mode = database.with_name(database.name + suffix).lstat().st_mode
+            except OSError:
+                raise UnavailableAdminSQLiteWALSidecarsError() from None
+            if not stat.S_ISREG(mode):
+                raise UnavailableAdminSQLiteWALSidecarsError()
+    # This is a metadata preflight, not a lock on a changing database or its sidecars.
+    return sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+
+
 def configured_backend_is_sync_sqlite() -> bool:
     """Check the synchronous local CLI dialect without loading the DBAPI driver."""
     configured = os.environ.get("DATABASE_URL")
@@ -55,7 +89,7 @@ def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
     if not is_file:
         raise LocalAdminDatabaseError("Database file not found; verify that the command uses the application's database.")
     readonly = create_engine(
-        "sqlite://", creator=lambda: sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
+        "sqlite://", creator=lambda: _connect_admin_readonly(database),
     )
     return database, readonly
 

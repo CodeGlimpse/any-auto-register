@@ -9,6 +9,7 @@ from sqlmodel import Session
 from core.admin_security_events import AdminEventKind, AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events
 from core.local_admin_db import (
     LocalAdminDatabaseError,
+    UnavailableAdminSQLiteWALSidecarsError,
     configured_backend_is_sync_sqlite,
     load_configured_admin_engine,
     open_admin_db_readonly,
@@ -40,7 +41,9 @@ def main() -> None:
             raise SystemExit("The updated administrator service has not initialized the audit table.")
         with Session(readonly) as db:
             events = recent_admin_events(db, args.limit)
-    except (OSError, SQLAlchemyError):
+    except UnavailableAdminSQLiteWALSidecarsError as exc:
+        raise SystemExit(str(exc)) from None
+    except (LocalAdminDatabaseError, OSError, SQLAlchemyError):
         raise SystemExit("Cannot read the administrator audit history. Verify the configured SQLite database and audit schema.") from None
     finally:
         readonly.dispose()

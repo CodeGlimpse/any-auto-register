@@ -14,6 +14,7 @@ from sqlmodel import Session
 from core.admin_security_events import AdminSecurityEvent
 from core.local_admin_db import (
     LocalAdminDatabaseError,
+    UnavailableAdminSQLiteWALSidecarsError,
     UnsupportedAdminSQLiteURIError,
     configured_backend_is_sync_sqlite,
     load_configured_admin_engine,
@@ -134,6 +135,8 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         else:
             results["password_hash"] = "unknown"
             results["totp"] = "unknown"
+    except UnavailableAdminSQLiteWALSidecarsError:
+        return {**results, "database": "wal_sidecars_unavailable"}, 2
     except (SQLAlchemyError, OSError, ValueError):
         return {**results, "database": "unreadable"}, 2
     finally:
@@ -164,6 +167,8 @@ def main() -> None:
             print(f"{key}: {value}")
         if results.get("database") == "unsupported_sqlite_uri":
             print("Use a plain SQLite file path for local read-only diagnostics.")
+        if results.get("database") == "wal_sidecars_unavailable":
+            print(str(UnavailableAdminSQLiteWALSidecarsError()))
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
         if any(results.get(key) == "missing_columns" for key in ("session_table", "audit_table")):
