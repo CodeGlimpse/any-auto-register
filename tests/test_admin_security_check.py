@@ -32,7 +32,7 @@ def test_local_diagnostic_distinguishes_ready_and_review(tmp_path, monkeypatch, 
     monkeypatch.setattr("sys.argv", ["admin_security_check", "--json"])
     with pytest.raises(SystemExit) as exited:
         check.main()
-    assert exited.value.code == 0
+    assert exited.value.code == (0 if os.name == "posix" else 1)
     output = capsys.readouterr().out
     assert json.loads(output)["configured_bind"] == "loopback"
     assert all(value not in output for value in (password, secret, filename.name))
@@ -232,7 +232,7 @@ def test_idle_timeout_check_uses_startup_validation_without_echoing_value(tmp_pa
             monkeypatch.setenv("APP_ADMIN_IDLE_SECONDS", setting)
             with pytest.raises(SystemExit) as raised:
                 check.main()
-            assert raised.value.code == exit_code
+            assert raised.value.code == max(exit_code, int(os.name != "posix"))
             output = capsys.readouterr().out
             assert json.loads(output)["admin_idle_timeout"] == expected
             assert "synthetic-private-value" not in output
@@ -292,3 +292,44 @@ def test_local_audit_cli_keeps_neighbors_around_malformed_historical_record(tmp_
         "2026-12-03T12:00:00.000+00:00\tlogin_completed",
     ]
     assert filename.read_bytes() == original
+
+
+@pytest.mark.parametrize("args", [[], ["--json"], ["--json", "--filesystem-only"]])
+def test_security_check_requires_review_when_filesystem_modes_are_not_checked(tmp_path, monkeypatch, capsys, args):
+    from types import SimpleNamespace
+
+    # Exercise the actual diagnostic and read-only SQLite on this test host.
+    # Emulate only the unsupported platform branch, not Windows ACL handling.
+    filename = tmp_path / "synthetic-otherwise-ready.sqlite"
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(auth, "engine", engine)
+    monkeypatch.setattr(check, "engine", engine)
+    monkeypatch.setattr(auth, "_get_env_fallback_value", lambda key: "")
+    monkeypatch.setattr(check, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    monkeypatch.delenv("APP_ADMIN_IDLE_SECONDS", raising=False)
+    secret = "JBSWY3DPEHPK3PXP"
+    try:
+        auth.initialize_admin("synthetic-admin-otherwise-ready")
+        with auth._write_auth() as db:
+            auth._set_config(db, "auth_totp_secret", secret)
+        original = filename.read_bytes()
+        monkeypatch.setattr("sys.argv", ["admin_security_check", *args])
+        with pytest.raises(SystemExit) as status:
+            check.main()
+        output = capsys.readouterr()
+        assert not output.err
+        assert filename.name not in output.out and secret not in output.out
+        assert filename.read_bytes() == original
+        assert status.value.code == 1
+        if "--json" in args:
+            result = json.loads(output.out)
+            assert all(result[f"db_{name}_mode"] == "not_checked" for name in ("file", "parent", "wal", "shm", "journal"))
+            if "--filesystem-only" not in args:
+                assert result["database"] == "read_only"
+                assert result["password_hash"] == "pbkdf2_sha256"
+                assert result["totp"] == "configured"
+        else:
+            assert "Filesystem permissions were not checked on this platform." in output.out
+    finally:
+        engine.dispose()

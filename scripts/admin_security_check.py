@@ -100,10 +100,12 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
     try:
         filesystem = _filesystem_status(database)
         results.update(filesystem)
-        risky_modes = {"group_or_other", "group_or_other_writable", "unexpected_file_type", "unknown"}
-        filesystem_action = any(mode in risky_modes for mode in filesystem.values())
+        modes_requiring_review = {
+            "group_or_other", "group_or_other_writable", "unexpected_file_type", "unknown", "not_checked",
+        }
+        filesystem_action = any(mode in modes_requiring_review for mode in filesystem.values())
         if filesystem_only:
-            return results, int(filesystem_action or os.name != "posix")
+            return results, int(filesystem_action)
         if "unexpected_file_type" in filesystem.values():
             return {**results, "database": "not_opened"}, 2
         results["database"] = "read_only"
@@ -155,6 +157,8 @@ def main() -> None:
             print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
+        if results.get("db_file_mode") == "not_checked":
+            print("Filesystem permissions were not checked on this platform.")
         print("POSIX mode metadata only: ACLs and higher ancestor directories are not checked.")
         if not args.filesystem_only:
             print("Configured bind only: live sockets, host container ports, and reverse proxies are not checked.")
