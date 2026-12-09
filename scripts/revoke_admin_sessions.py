@@ -4,14 +4,15 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from sqlalchemy import delete
+from sqlalchemy import delete, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, create_engine
 
-from api.auth import AdminSession
 from core.admin_security_events import record_admin_event
 
 _CONFIRM = "REVOKE ALL ADMIN SESSIONS"
+# Explicit-path offline recovery must not load the application database configuration.
+_ADMIN_SESSIONS_TABLE = table("admin_sessions")
 
 
 def revoke_all_local_sessions(database: Path) -> int:
@@ -24,7 +25,7 @@ def revoke_all_local_sessions(database: Path) -> int:
     )
     try:
         with Session(engine) as db, db.begin():
-            deleted = db.exec(delete(AdminSession)).rowcount
+            deleted = db.exec(delete(_ADMIN_SESSIONS_TABLE)).rowcount
             if deleted < 0:
                 raise RuntimeError("Session revocation count was not available.")
             record_admin_event(db, "all_sessions_revoked_local")
