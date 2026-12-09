@@ -1571,6 +1571,7 @@ function SecurityPanel() {
     } catch (e: any) {
       msg.error(e.message)
     } finally {
+      pwForm.resetFields()
       setLoading(false)
     }
   }
@@ -1681,7 +1682,7 @@ function SecurityPanel() {
             </Form>
           </Card>
           <Card title="修改密码">
-            <Form form={pwForm} name="admin_change_password" layout="vertical" onFinish={handleChangePassword} requiredMark={false} style={{ maxWidth: 360 }}>
+            <Form form={pwForm} name="admin_change_password" disabled={loading} layout="vertical" onFinish={handleChangePassword} requiredMark={false} style={{ maxWidth: 360 }}>
               <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
                 <Input.Password placeholder="当前密码" />
               </Form.Item>
