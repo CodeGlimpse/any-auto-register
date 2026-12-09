@@ -71,8 +71,13 @@ def test_self_check_json_classifies_nontext_admin_metadata(
     monkeypatch.setattr(check, "_filesystem_status", lambda _: {"db_file_mode": "owner_only"})
     monkeypatch.setattr(check, "_idle_status", lambda: "disabled")
     monkeypatch.setenv("HOST", "127.0.0.1")
-    tables = [check.AdminSession.__tablename__, check.AdminSecurityEvent.__tablename__, ConfigItem.__tablename__]
-    monkeypatch.setattr(check, "inspect", lambda db: SimpleNamespace(get_table_names=lambda: tables))
+    tables = {
+        model.__tablename__: model.__table__ for model in (check.AdminSession, check.AdminSecurityEvent, ConfigItem)
+    }
+    monkeypatch.setattr(check, "inspect", lambda db: SimpleNamespace(
+        get_table_names=lambda: list(tables),
+        get_columns=lambda name: [{"name": column.name} for column in tables[name].columns],
+    ))
     monkeypatch.setattr(check, "Session", lambda db: nullcontext(mock_db))
     monkeypatch.setattr(check, "_config", lambda db, key: {
         "auth_password_hash": stored_hash, "auth_totp_secret": secret,
@@ -108,6 +113,88 @@ def test_legacy_or_incomplete_database_is_flagged(tmp_path, monkeypatch):
     assert result["session_table"] == result["audit_table"] == "missing"
     assert verifier not in result.values()
     engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "missing_table, missing_column, expected_session, expected_audit",
+    [
+        (None, None, "present", "present"),
+        ("admin_sessions", None, "missing", "present"),
+        ("admin_sessions", "generation", "missing_columns", "present"),
+        ("admin_sessions", "last_seen_at", "missing_columns", "present"),
+        ("admin_security_events", None, "present", "missing"),
+        ("admin_security_events", "occurred_at", "present", "missing_columns"),
+    ],
+)
+def test_local_cli_checks_columns_in_existing_admin_tables(
+    tmp_path, missing_table, missing_column, expected_session, expected_audit
+):
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    filename = tmp_path / "synthetic-private-partial-restore.sqlite"
+    verifier = "pbkdf2_sha256$600000$" + ("1" * 32) + "$" + ("2" * 64)
+    totp = "JBSWY3DPEHPK3PXP"
+    schema = {
+        "admin_sessions": {
+            "digest": "TEXT PRIMARY KEY",
+            "purpose": "TEXT NOT NULL",
+            "expires_at": "FLOAT NOT NULL",
+            "generation": "TEXT NOT NULL",
+            "upgraded_hash": "TEXT NOT NULL",
+            "failed_totp_attempts": "INTEGER NOT NULL DEFAULT 0",
+            "last_seen_at": "FLOAT",
+        },
+        "admin_security_events": {
+            "id": "INTEGER PRIMARY KEY",
+            "occurred_at": "TEXT NOT NULL",
+            "kind": "TEXT NOT NULL",
+        },
+    }
+    if missing_table and missing_column:
+        del schema[missing_table][missing_column]
+    elif missing_table:
+        del schema[missing_table]
+    with closing(sqlite3.connect(filename)) as connection, connection:
+        connection.execute("CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.executemany("INSERT INTO configs VALUES (?, ?)", [
+            ("auth_password_hash", verifier),
+            ("auth_totp_secret", totp),
+        ])
+        for table, columns in schema.items():
+            # A restored database may also contain unrelated columns, which
+            # do not make an otherwise complete schema incompatible.
+            specs = [f"{column} {spec}" for column, spec in columns.items()]
+            specs.append("synthetic_private_metadata TEXT")
+            connection.execute(f"CREATE TABLE {table} ({', '.join(specs)})")
+    filename.chmod(0o600)
+    original = filename.read_bytes()
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "PYTHONPATH") if key in os.environ}
+    env.update({
+        "DATABASE_URL": f"sqlite:///{filename.as_posix()}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.admin_security_check", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert not result.stderr
+    assert all(value not in result.stdout for value in (filename.name, verifier, totp, "synthetic_private_metadata"))
+    assert filename.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {filename}
+    evidence = json.loads(result.stdout)
+    assert evidence["database"] == "read_only"
+    assert evidence["password_hash"] == "pbkdf2_sha256"
+    assert evidence["totp"] == "configured"
+    assert evidence["session_table"] == expected_session
+    assert evidence["audit_table"] == expected_audit
+    assert result.returncode == int(missing_table is not None or os.name != "posix")
 
 
 def test_diagnostic_does_not_create_missing_database(tmp_path, monkeypatch):

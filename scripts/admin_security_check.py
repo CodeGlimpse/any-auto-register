@@ -6,7 +6,8 @@ import os
 import stat
 from pathlib import Path
 
-from sqlalchemy import inspect
+from sqlalchemy import Table, inspect
+from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
@@ -84,6 +85,13 @@ def _idle_status() -> str:
         return "invalid_configuration"
 
 
+def _required_columns_status(inspector: Inspector, table_names: set[str], model_table: Table) -> str:
+    if model_table.name not in table_names:
+        return "missing"
+    found = {column["name"] for column in inspector.get_columns(model_table.name)}
+    return "present" if set(model_table.columns.keys()) <= found else "missing_columns"
+
+
 def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, str], int]:
     if engine is None:
         return {"database": "unavailable"}, 2
@@ -109,9 +117,10 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         if "unexpected_file_type" in filesystem.values():
             return {**results, "database": "not_opened"}, 2
         results["database"] = "read_only"
-        tables = set(inspect(readonly).get_table_names())
-        results["session_table"] = "present" if AdminSession.__tablename__ in tables else "missing"
-        results["audit_table"] = "present" if AdminSecurityEvent.__tablename__ in tables else "missing"
+        inspector = inspect(readonly)
+        tables = set(inspector.get_table_names())
+        results["session_table"] = _required_columns_status(inspector, tables, AdminSession.__table__)
+        results["audit_table"] = _required_columns_status(inspector, tables, AdminSecurityEvent.__table__)
         if ConfigItem.__tablename__ in tables:
             with Session(readonly) as db:
                 stored_hash = _config(db, "auth_password_hash")
@@ -157,10 +166,13 @@ def main() -> None:
             print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
+        if any(results.get(key) == "missing_columns" for key in ("session_table", "audit_table")):
+            print("Verify the configured SQLite database and its administrator schema before use.")
         if results.get("db_file_mode") == "not_checked":
             print("Filesystem permissions were not checked on this platform.")
         print("POSIX mode metadata only: ACLs and higher ancestor directories are not checked.")
         if not args.filesystem_only:
+            print("Table checks cover required column names only, not stored rows or constraints.")
             print("Configured bind only: live sockets, host container ports, and reverse proxies are not checked.")
     raise SystemExit(status)
 
