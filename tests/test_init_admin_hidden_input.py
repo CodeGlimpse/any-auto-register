@@ -52,7 +52,7 @@ def test_password_prompt_never_reads_echoed_input(admin_cli, monkeypatch, fallba
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", stdlib_getpass.GetPassWarning)
         with pytest.raises(SystemExit, match="Cannot hide password input"):
-            module.main()
+            module.main([])
     assert len(hidden_attempts) == fallback_at
     assert stream.getvalue() == ""
     stdin.readline.assert_not_called()
@@ -65,7 +65,7 @@ def test_noninteractive_input_never_prompts(admin_cli, monkeypatch):
     prompt = Mock()
     monkeypatch.setattr(module, "getpass", prompt)
     with pytest.raises(SystemExit, match="interactive local terminal"):
-        module.main()
+        module.main([])
     prompt.assert_not_called()
     initialize.assert_not_called()
 
@@ -74,7 +74,7 @@ def test_mismatched_hidden_entries_do_not_initialize(admin_cli, monkeypatch):
     module, _, initialize = admin_cli
     monkeypatch.setattr(module, "getpass", Mock(side_effect=["synthetic-one", "synthetic-two"]))
     with pytest.raises(SystemExit, match="Passwords do not match"):
-        module.main()
+        module.main([])
     initialize.assert_not_called()
 
 
@@ -83,7 +83,7 @@ def test_matching_hidden_entries_initialize_once(admin_cli, monkeypatch, capsys)
     synthetic_password = "synthetic-admin-only-input"
     prompt = Mock(return_value=synthetic_password)
     monkeypatch.setattr(module, "getpass", prompt)
-    module.main()
+    module.main([])
     assert prompt.call_count == 2
     initialize.assert_called_once_with(synthetic_password)
     assert capsys.readouterr().out.strip() == "Management password initialized."
@@ -97,7 +97,7 @@ def test_canceling_a_hidden_prompt_never_initializes(admin_cli, monkeypatch, abo
     prompt = Mock(side_effect=responses)
     monkeypatch.setattr(module, "getpass", prompt)
     with pytest.raises((SystemExit, EOFError, KeyboardInterrupt)) as raised:
-        module.main()
+        module.main([])
     assert isinstance(raised.value, SystemExit)
     assert str(raised.value) == "Canceled; no administrator password was initialized."
     assert raised.value.__suppress_context__
@@ -124,7 +124,7 @@ def test_persistence_failure_hides_internal_details(admin_cli, monkeypatch, caps
     monkeypatch.setattr(module, "getpass", Mock(return_value=synthetic_password))
     initialize.side_effect = persistence_error
     with pytest.raises((SystemExit, OSError, OperationalError)) as caught:
-        module.main()
+        module.main([])
     assert isinstance(caught.value, SystemExit)
     assert caught.value.__suppress_context__
     detail = str(caught.value)
@@ -140,7 +140,7 @@ def test_existing_initialized_refusal_remains_actionable(admin_cli, monkeypatch,
     monkeypatch.setattr(module, "getpass", Mock(return_value="synthetic-admin-only-input"))
     initialize.side_effect = ValueError("Administrator password is already initialized.")
     with pytest.raises(SystemExit, match="Administrator password is already initialized."):
-        module.main()
+        module.main([])
     assert capsys.readouterr().out == ""
     initialize.assert_called_once()
 
@@ -171,7 +171,9 @@ def deny_io(event, args):
         raise AssertionError('Invalid configuration must not open a database or socket.')
 
 getpass.getpass = no_prompt
-sys.stdin.isatty = lambda: sys.argv[1] == 'tty'
+terminal = sys.argv[1]
+sys.stdin.isatty = lambda: terminal == 'tty'
+sys.argv = ["init_admin"]
 sys.addaudithook(deny_io)
 runpy.run_module('scripts.init_admin', run_name='__main__')
 '''
@@ -317,4 +319,56 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
     assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr.strip() == "Database unavailable; verify the configured application database."
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize(("argument", "code", "message"), [
+    ("--help", 0, "Initialize the management password"),
+    ("--unsupported", 2, "unrecognized arguments"),
+])
+def test_initializer_parses_help_and_invalid_arguments_before_database_or_prompt(tmp_path, interactive, argument, code, message):
+    import os
+    import subprocess
+
+    guard = """
+import getpass
+import runpy
+import sys
+
+def deny(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("Parsing arguments must not connect to a database or socket.")
+    if event == "import" and args[0].split(".")[0] in ("sqlalchemy", "sqlmodel", "core", "api"):
+        raise AssertionError("Parsing arguments must not load application or database dependencies.")
+
+def no_prompt(*args, **kwargs):
+    raise AssertionError("Parsing arguments must not prompt for a password.")
+
+getpass.getpass = no_prompt
+terminal, argument = sys.argv[1:]
+sys.stdin.isatty = lambda: terminal == "tty"
+sys.argv = ["init_admin", argument]
+sys.addaudithook(deny)
+runpy.run_module("scripts.init_admin", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        "DATABASE_URL": "sqlite:///synthetic-argv-fixture.sqlite",
+        "PYTHONPATH": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for name in ("PATH", "SystemRoot"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-c", guard, "tty" if interactive else "pipe", argument],
+        cwd=tmp_path, env=env, text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == code
+    assert "Traceback" not in result.stdout + result.stderr
+    if code == 0:
+        assert message in result.stdout and not result.stderr
+    else:
+        assert message in result.stderr and not result.stdout
     assert list(tmp_path.iterdir()) == []

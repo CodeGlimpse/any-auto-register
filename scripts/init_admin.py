@@ -1,13 +1,15 @@
 """Initialize the management password without listening on a network socket."""
+from __future__ import annotations
+
+import argparse
 from getpass import GetPassWarning, getpass
 import sys
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 import warnings
 
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
-
-from core.local_admin_db import configured_backend_is_sync_sqlite, load_configured_admin_engine
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
 
 
 def _is_in_memory_sqlite(engine: Engine) -> bool:
@@ -23,9 +25,15 @@ def _is_in_memory_sqlite(engine: Engine) -> bool:
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    argparse.ArgumentParser(description=__doc__).parse_args(argv)
     if not sys.stdin.isatty():
         raise SystemExit("Run initialization from an interactive local terminal.")
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from core.local_admin_db import configured_backend_is_sync_sqlite, load_configured_admin_engine
+
     try:
         # Refuse external database backends before constructing their engine or loading a driver.
         if not configured_backend_is_sync_sqlite():
