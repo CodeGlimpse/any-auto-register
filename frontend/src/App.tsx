@@ -85,7 +85,9 @@ function AppContent() {
       await apiFetch('/auth/logout', { method: 'POST' })
       // The server revoked the session sent with this request, not a new
       // login that another tab may have installed while it was pending.
-      if (getToken() === session) clearToken()
+      const currentSession = getToken()
+      if (currentSession && currentSession !== session) return
+      if (currentSession === session) clearToken()
       navigate('/login', { replace: true })
     } catch {
       // A connection error does not confirm server-side revocation.
