@@ -1,0 +1,82 @@
+"""Exercise only the local admin CLI; never import server or account workflows."""
+import getpass as stdlib_getpass
+import importlib.util
+from io import StringIO
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+import warnings
+
+import pytest
+
+
+@pytest.fixture
+def admin_cli(monkeypatch):
+    auth = ModuleType("api.auth")
+    auth.initialize_admin = Mock()
+    monkeypatch.setitem(sys.modules, auth.__name__, auth)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "init_admin.py"
+    spec = importlib.util.spec_from_file_location("isolated_admin_cli", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    stdin = Mock()
+    stdin.isatty.return_value = True
+    monkeypatch.setattr(module, "sys", SimpleNamespace(stdin=stdin))
+    return module, stdin, auth.initialize_admin
+
+
+@pytest.mark.parametrize("fallback_at", [1, 2])
+def test_password_prompt_never_reads_echoed_input(admin_cli, monkeypatch, fallback_at):
+    module, stdin, initialize = admin_cli
+    synthetic_password = "synthetic-admin-only-input"
+    stdin.readline.return_value = synthetic_password + "\n"
+    stream = StringIO()
+    monkeypatch.setattr(stdlib_getpass, "sys", SimpleNamespace(stdin=stdin, stderr=stream))
+    hidden_attempts = []
+
+    def prompt(label):
+        hidden_attempts.append(label)
+        if len(hidden_attempts) == fallback_at:
+            return stdlib_getpass.fallback_getpass(label, stream)
+        return synthetic_password
+
+    monkeypatch.setattr(module, "getpass", prompt)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", stdlib_getpass.GetPassWarning)
+        with pytest.raises(SystemExit, match="Cannot hide password input"):
+            module.main()
+    assert len(hidden_attempts) == fallback_at
+    assert stream.getvalue() == ""
+    stdin.readline.assert_not_called()
+    initialize.assert_not_called()
+
+
+def test_noninteractive_input_never_prompts(admin_cli, monkeypatch):
+    module, stdin, initialize = admin_cli
+    stdin.isatty.return_value = False
+    prompt = Mock()
+    monkeypatch.setattr(module, "getpass", prompt)
+    with pytest.raises(SystemExit, match="interactive local terminal"):
+        module.main()
+    prompt.assert_not_called()
+    initialize.assert_not_called()
+
+
+def test_mismatched_hidden_entries_do_not_initialize(admin_cli, monkeypatch):
+    module, _, initialize = admin_cli
+    monkeypatch.setattr(module, "getpass", Mock(side_effect=["synthetic-one", "synthetic-two"]))
+    with pytest.raises(SystemExit, match="Passwords do not match"):
+        module.main()
+    initialize.assert_not_called()
+
+
+def test_matching_hidden_entries_initialize_once(admin_cli, monkeypatch, capsys):
+    module, _, initialize = admin_cli
+    synthetic_password = "synthetic-admin-only-input"
+    prompt = Mock(return_value=synthetic_password)
+    monkeypatch.setattr(module, "getpass", prompt)
+    module.main()
+    assert prompt.call_count == 2
+    initialize.assert_called_once_with(synthetic_password)
+    assert capsys.readouterr().out.strip() == "Management password initialized."

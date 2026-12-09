@@ -1,6 +1,7 @@
 """Initialize the management password without listening on a network socket."""
-from getpass import getpass
+from getpass import GetPassWarning, getpass
 import sys
+import warnings
 
 from api.auth import initialize_admin
 
@@ -8,8 +9,16 @@ from api.auth import initialize_admin
 def main() -> None:
     if not sys.stdin.isatty():
         raise SystemExit("Run initialization from an interactive local terminal.")
-    password = getpass("New admin password (12+ characters): ")
-    if password != getpass("Repeat admin password: "):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            password = getpass("New admin password (12+ characters): ")
+            repeated = getpass("Repeat admin password: ")
+    except GetPassWarning:
+        raise SystemExit(
+            "Cannot hide password input. Run initialization in a local terminal that supports hidden input."
+        ) from None
+    if password != repeated:
         raise SystemExit("Passwords do not match.")
     try:
         initialize_admin(password)
