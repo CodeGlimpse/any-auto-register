@@ -21,6 +21,16 @@ def configured_backend_is_sync_sqlite() -> bool:
     return url.get_backend_name() == "sqlite" and not url.get_dialect().is_async
 
 
+def load_configured_admin_engine() -> Engine:
+    """Load the engine only after the calling CLI validates its local configuration."""
+    try:
+        from .db import engine
+    except ModuleNotFoundError:
+        # Scope this to engine setup, not other CLI or application imports.
+        raise LocalAdminDatabaseError("Cannot load the configured SQLite engine or its driver.") from None
+    return engine
+
+
 def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
     name = engine.url.database
     if engine.dialect.name != "sqlite" or not name or name == ":memory:":

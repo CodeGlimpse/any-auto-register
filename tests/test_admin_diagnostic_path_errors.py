@@ -91,7 +91,8 @@ def test_local_admin_cli_hides_cyclic_database_paths(tmp_path, module, args, cod
     "sqlite://synthetic-mistyped-host/synthetic-local-fixture.sqlite",
     "postgresql+pg8000://fixture:synthetic-only@fixture.invalid/synthetic-local-fixture.sqlite",
     "sqlite+aiosqlite:///synthetic-local-fixture.sqlite",
-], ids=["malformed-sqlite", "unsupported-backend", "async-sqlite"])
+    "sqlite+pysqlcipher:///synthetic-local-fixture.sqlite",
+], ids=["malformed-sqlite", "unsupported-backend", "async-sqlite", "missing-sqlite-driver"])
 def test_local_admin_cli_handles_invalid_database_configuration(tmp_path, module, args, code, expected, database_url):
     guard = """
 import os
@@ -104,6 +105,9 @@ def deny_io(event, args):
     if event == "import" and os.environ["DATABASE_URL"].startswith(("postgresql", "sqlite+aiosqlite")) and args[0] in ("core.db", "pg8000", "aiosqlite"):
         raise AssertionError("Unsupported database must be refused before loading its engine or driver.")
 
+if os.environ["DATABASE_URL"].startswith("sqlite+pysqlcipher"):
+    sys.modules["sqlcipher3"] = None
+    sys.modules["pysqlcipher3"] = None
 sys.addaudithook(deny_io)
 sys.argv = sys.argv[1:]
 runpy.run_module(sys.argv[0], run_name="__main__")

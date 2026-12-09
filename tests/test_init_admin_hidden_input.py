@@ -277,3 +277,44 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
     assert completed.stdout == ""
     assert completed.stderr.strip() == "Administrator initialization requires a local SQLite database with a synchronous driver."
     assert list(tmp_path.iterdir()) == []
+
+def test_initializer_handles_missing_sync_driver_before_password_prompt(tmp_path):
+    import os
+    import subprocess
+
+    guard = """
+import getpass
+import runpy
+import sys
+
+def deny(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("A missing SQLite driver must not open a database or socket.")
+
+def no_prompt(*args, **kwargs):
+    raise AssertionError("A missing SQLite driver must not prompt for a password.")
+
+getpass.getpass = no_prompt
+sys.stdin.isatty = lambda: True
+sys.modules["sqlcipher3"] = None
+sys.modules["pysqlcipher3"] = None
+sys.addaudithook(deny)
+runpy.run_module("scripts.init_admin", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        "DATABASE_URL": "sqlite+pysqlcipher:///synthetic-local-fixture.sqlite",
+        "PYTHONPATH": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for name in ("PATH", "SystemRoot"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-c", guard], cwd=tmp_path, env=env,
+        text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "Database unavailable; verify the configured application database."
+    assert list(tmp_path.iterdir()) == []

@@ -7,7 +7,7 @@ import warnings
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from core.local_admin_db import configured_backend_is_sync_sqlite
+from core.local_admin_db import configured_backend_is_sync_sqlite, load_configured_admin_engine
 
 
 def _is_in_memory_sqlite(engine: Engine) -> bool:
@@ -30,8 +30,8 @@ def main() -> None:
         # Refuse external database backends before constructing their engine or loading a driver.
         if not configured_backend_is_sync_sqlite():
             raise SystemExit("Administrator initialization requires a local SQLite database with a synchronous driver.")
+        engine = load_configured_admin_engine()
         from api.auth import initialize_admin
-        from core.db import engine
     except (OSError, SQLAlchemyError, ValueError):
         raise SystemExit("Database unavailable; verify the configured application database.") from None
     # A memory-only store disappears when the CLI exits. Never report that as initialization.
