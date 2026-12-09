@@ -234,3 +234,45 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
     assert result.stdout == ""
     assert result.stderr.strip() == "Administrator initialization requires a persistent SQLite database, not an in-memory one."
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql+pg8000://fixture:synthetic-only@fixture.invalid/fixture_db",
+    "mysql+pymysql://fixture:synthetic-only@fixture.invalid/fixture_db",
+])
+def test_initializer_rejects_non_sqlite_before_engine_or_prompt(tmp_path, url):
+    import os
+    import subprocess
+
+    guard = """
+import getpass
+import runpy
+import sys
+
+def deny(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("A non-SQLite URL must not open a database or socket.")
+    if event == "import" and args[0] in ("core.db", "pg8000", "pymysql"):
+        raise AssertionError("A non-SQLite URL must not load the configured engine or driver.")
+
+def no_prompt(*args, **kwargs):
+    raise AssertionError("A non-SQLite URL must not prompt for a password.")
+
+getpass.getpass = no_prompt
+sys.stdin.isatty = lambda: True
+sys.addaudithook(deny)
+runpy.run_module("scripts.init_admin", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {"DATABASE_URL": url, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    for name in ("PATH", "SystemRoot"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    completed = subprocess.run(
+        [sys.executable, "-c", guard], cwd=tmp_path, env=env, text=True,
+        capture_output=True, timeout=10,
+    )
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert completed.stderr.strip() == "Administrator initialization requires a local SQLite database."
+    assert list(tmp_path.iterdir()) == []

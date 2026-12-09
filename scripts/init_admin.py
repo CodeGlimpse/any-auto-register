@@ -1,10 +1,11 @@
 """Initialize the management password without listening on a network socket."""
 from getpass import GetPassWarning, getpass
+import os
 import sys
 from urllib.parse import unquote
 import warnings
 
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 
@@ -25,6 +26,10 @@ def main() -> None:
     if not sys.stdin.isatty():
         raise SystemExit("Run initialization from an interactive local terminal.")
     try:
+        configured = os.environ.get("DATABASE_URL")
+        # Refuse external database backends before constructing their engine or loading a driver.
+        if configured is not None and make_url(configured).get_backend_name() != "sqlite":
+            raise SystemExit("Administrator initialization requires a local SQLite database.")
         from api.auth import initialize_admin
         from core.db import engine
     except (OSError, SQLAlchemyError, ValueError):
