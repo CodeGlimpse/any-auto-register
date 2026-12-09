@@ -90,7 +90,12 @@ def _digest(value: str) -> str:
 
 
 def _generation(db: Session) -> str:
-    return _digest(_config(db, "auth_password_hash") + "\0" + _config(db, "auth_totp_secret"))
+    password_hash = _config(db, "auth_password_hash")
+    factor = _config(db, "auth_totp_secret")
+    if not isinstance(password_hash, str) or not isinstance(factor, str):
+        # Legacy SQLite storage may contain a BLOB in a text column.
+        raise HTTPException(status_code=401, detail="会话无效或已过期，请重新登录")
+    return _digest(password_hash + "\0" + factor)
 
 
 def admin_idle_timeout() -> int:
@@ -277,8 +282,10 @@ def _totp_at(secret: str, counter: int) -> str:
     return str(code % 1_000_000).zfill(6)
 
 
-def admin_totp_configuration(secret: str) -> str:
+def admin_totp_configuration(secret: object) -> str:
     """Report compatibility with the existing decoder without returning a seed."""
+    if not isinstance(secret, str):
+        return "invalid_configuration"
     if not secret:
         return "not_configured"
     try:

@@ -707,3 +707,39 @@ def test_factor_status_is_limited_to_authenticated_admin(isolated_admin, admin_c
     status = client.get("/api/auth/status", headers=bearer(response.json()["access_token"]))
     assert status.json() == {"has_password": True, "has_totp": True}
     assert status.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("malformed_factor", (b"JBSWY3DPEHPK3PXP", b""))
+def test_nontext_stored_factor_denies_admin_auth_without_exposing_it(
+    isolated_admin, malformed_factor,
+):
+    from sqlmodel import select
+
+    client, database = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    with database.begin() as conn:
+        # Model an installed SQLite database with an incorrectly typed factor.
+        conn.exec_driver_sql(
+            "INSERT INTO configs (key, value) VALUES (?, ?)",
+            ("auth_totp_secret", malformed_factor),
+        )
+    with Session(database) as db:
+        sessions_before = [(row.digest, row.purpose) for row in db.exec(select(auth.AdminSession))]
+        events_before = [row.kind for row in db.exec(select(auth.AdminSecurityEvent))]
+
+    limited = TestClient(client.app, raise_server_exceptions=False)
+    assert limited.get("/api/auth/status").json() == {"has_password": True}
+    retry = limited.post("/api/auth/login", json={"password": ADMIN_PW})
+    prior = limited.get("/api/auth/status", headers=bearer(token))
+    assert retry.status_code == 503
+    assert "在服务主机运行安全自检" in retry.json()["detail"]
+    assert prior.status_code == 401
+    assert set(retry.json()) == set(prior.json()) == {"detail"}
+    assert retry.headers["cache-control"] == prior.headers["cache-control"] == "no-store"
+    private_values = (token, ADMIN_PW, "JBSWY3DPEHPK3PXP", "Traceback")
+    assert all(value not in retry.text + prior.text for value in private_values)
+    with Session(database) as db:
+        assert [(row.digest, row.purpose) for row in db.exec(select(auth.AdminSession))] == sessions_before
+        assert [row.kind for row in db.exec(select(auth.AdminSecurityEvent))] == events_before
+        assert db.get(ConfigItem, "auth_totp_secret").value == malformed_factor
