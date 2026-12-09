@@ -244,6 +244,23 @@ Docker Compose 部署请在运行中的容器内交互执行 `docker compose exe
 
 > 如果你已经执行过 `npm run build`，前端会由 FastAPI 直接托管，因此访问的是 `8000`，不是 `5173`。
 
+### 本地验证管理员安全功能
+
+用 Python 3.12 创建独立测试环境。只安装管理员测试需要的依赖；无需安装应用运行依赖、启动服务或连接已有数据库。测试通过进程内 HTTP 客户端和 pytest 临时 SQLite 文件运行。
+
+```bash
+test_env="$(mktemp -d)"
+python3.12 -m venv "$test_env/venv"
+"$test_env/venv/bin/python" -m pip install -r requirements-admin-test.txt
+DATABASE_URL=sqlite:// PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  "$test_env/venv/bin/python" -m pytest -q \
+  tests/test_admin_defense.py tests/test_admin_diagnostic_path_errors.py \
+  tests/test_admin_security_check.py tests/test_private_admin_database.py \
+  tests/test_init_admin_hidden_input.py tests/test_revoke_admin_sessions_cli.py
+```
+
+这是独立的本地验证命令，不要在生产环境中运行，也不要改成部署使用的数据库地址。文件权限测试检查 POSIX 权限位，不验证 Windows ACL。
+
 ## Windows 启动脚本说明
 
 仓库内已提供以下脚本：

@@ -1,0 +1,7 @@
+# Isolated local tests for administrator controls; not application dependencies.
+fastapi>=0.110.0
+sqlmodel>=0.0.16
+# TestClient's verified HTTPX2 integration; avoid unrelated framework extras.
+starlette>=1.10.0
+httpx2>=2.0.0
+pytest>=8.0
