@@ -1,9 +1,24 @@
 """Initialize the management password without listening on a network socket."""
 from getpass import GetPassWarning, getpass
 import sys
+from urllib.parse import unquote
 import warnings
 
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+
+
+def _is_in_memory_sqlite(engine: Engine) -> bool:
+    if engine.dialect.name != "sqlite":
+        return False
+    database = engine.url.database
+    if not database or database == ":memory:":
+        return True
+    query = engine.url.query
+    uri_enabled = str(query.get("uri", "")).lower() in {"true", "1", "yes", "on"}
+    return uri_enabled and database.startswith("file:") and (
+        unquote(database) == "file::memory:" or query.get("mode") == "memory"
+    )
 
 
 def main() -> None:
@@ -11,8 +26,12 @@ def main() -> None:
         raise SystemExit("Run initialization from an interactive local terminal.")
     try:
         from api.auth import initialize_admin
+        from core.db import engine
     except (OSError, SQLAlchemyError, ValueError):
         raise SystemExit("Database unavailable; verify the configured application database.") from None
+    # A memory-only store disappears when the CLI exits. Never report that as initialization.
+    if _is_in_memory_sqlite(engine):
+        raise SystemExit("Administrator initialization requires a persistent SQLite database, not an in-memory one.")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", GetPassWarning)

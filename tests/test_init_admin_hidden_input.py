@@ -17,6 +17,12 @@ def admin_cli(monkeypatch):
     auth = ModuleType("api.auth")
     auth.initialize_admin = Mock()
     monkeypatch.setitem(sys.modules, auth.__name__, auth)
+    db = ModuleType("core.db")
+    db.engine = SimpleNamespace(
+        dialect=SimpleNamespace(name="sqlite"),
+        url=SimpleNamespace(database="fixture.sqlite", query={}),
+    )
+    monkeypatch.setitem(sys.modules, db.__name__, db)
     script = Path(__file__).resolve().parents[1] / "scripts" / "init_admin.py"
     spec = importlib.util.spec_from_file_location("isolated_admin_cli", script)
     module = importlib.util.module_from_spec(spec)
@@ -185,4 +191,46 @@ runpy.run_module('scripts.init_admin', run_name='__main__')
     assert completed.returncode == 1
     assert completed.stdout == ''
     assert completed.stderr.strip() == expected
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("url", [
+    "sqlite://",
+    "sqlite:///:memory:",
+    "sqlite:///file:synthetic-memory-db?mode=memory&cache=shared&uri=true",
+    "sqlite:///file::memory:?cache=shared&uri=true",
+])
+def test_initializer_refuses_in_memory_sqlite_before_prompt(tmp_path, url):
+    import os
+    import subprocess
+
+    guard = """
+import getpass
+import runpy
+import sys
+
+def no_prompt(*args, **kwargs):
+    raise AssertionError("An ephemeral database must not prompt for a password.")
+
+def deny_io(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("An ephemeral database must be refused without connecting.")
+
+getpass.getpass = no_prompt
+sys.stdin.isatty = lambda: True
+sys.addaudithook(deny_io)
+runpy.run_module("scripts.init_admin", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {"DATABASE_URL": url, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    for name in ("PATH", "SystemRoot"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-c", guard], cwd=tmp_path, env=env,
+        text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "Administrator initialization requires a persistent SQLite database, not an in-memory one."
     assert list(tmp_path.iterdir()) == []
