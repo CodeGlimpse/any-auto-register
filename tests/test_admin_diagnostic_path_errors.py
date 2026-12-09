@@ -74,3 +74,57 @@ def test_local_admin_cli_hides_cyclic_database_paths(tmp_path, module, args, cod
             "Database file not found; verify that the command uses the application's database.",
         }
     assert a.is_symlink() and b.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "module, args, code, expected",
+    [
+        ("scripts.admin_security_check", ["--json"], 2, "unavailable"),
+        ("scripts.admin_security_check", ["--json", "--filesystem-only"], 2, "unavailable"),
+        ("scripts.admin_security_events", [], 1, "Database unavailable"),
+        ("scripts.admin_security_check", ["--help"], 0, "usage:"),
+        ("scripts.admin_security_events", ["--help"], 0, "usage:"),
+        ("scripts.admin_security_events", ["--limit", "0"], 2, "--limit must be between"),
+    ],
+)
+def test_local_admin_cli_handles_malformed_database_configuration(tmp_path, module, args, code, expected):
+    guard = """
+import runpy
+import sys
+
+def deny_io(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("Invalid configuration must not open a database or socket.")
+
+sys.addaudithook(deny_io)
+sys.argv = sys.argv[1:]
+runpy.run_module(sys.argv[0], run_name="__main__")
+"""
+    env = {
+        "DATABASE_URL": "sqlite://synthetic-mistyped-host/synthetic-local-fixture.sqlite",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for key in ("PATH", "SystemRoot"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    result = subprocess.run(
+        [sys.executable, "-c", guard, module, *args],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == code
+    assert "Traceback" not in output
+    assert "synthetic-local-fixture.sqlite" not in output
+    assert list(tmp_path.iterdir()) == []
+    if expected == "unavailable":
+        assert json.loads(result.stdout) == {"database": "unavailable"}
+        assert not result.stderr
+    elif code == 0:
+        assert expected in result.stdout and not result.stderr
+    else:
+        assert expected in result.stderr and not result.stdout

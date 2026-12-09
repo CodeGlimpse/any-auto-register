@@ -10,11 +10,17 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
-from api.auth import AdminSession, _config, admin_idle_timeout, admin_totp_configuration, password_hash_scheme
 from core.admin_security_events import AdminSecurityEvent
-from core.config_store import ConfigItem
-from core.db import engine
 from core.local_admin_db import LocalAdminDatabaseError, open_admin_db_readonly
+
+try:
+    from core.db import engine
+except (SQLAlchemyError, ValueError):
+    # Invalid configuration can fail during engine setup, before SQLite is opened.
+    engine = None
+else:
+    from api.auth import AdminSession, _config, admin_idle_timeout, admin_totp_configuration, password_hash_scheme
+    from core.config_store import ConfigItem
 
 
 def _bind_scope(host: str) -> str:
@@ -71,6 +77,8 @@ def _idle_status() -> str:
 
 
 def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, str], int]:
+    if engine is None:
+        return {"database": "unavailable"}, 2
     results = {} if filesystem_only else {
         "configured_bind": _bind_scope(os.environ.get("HOST", "127.0.0.1")),
         "admin_idle_timeout": _idle_status(),

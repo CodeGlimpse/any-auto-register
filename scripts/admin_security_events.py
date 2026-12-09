@@ -7,8 +7,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
 from core.admin_security_events import AdminEventKind, AdminSecurityEvent, RETENTION_LIMIT, recent_admin_events
-from core.db import engine
 from core.local_admin_db import LocalAdminDatabaseError, open_admin_db_readonly
+
+try:
+    from core.db import engine
+except (SQLAlchemyError, ValueError):
+    # Invalid configuration can fail before SQLite is opened.
+    engine = None
 
 
 def main() -> None:
@@ -17,6 +22,8 @@ def main() -> None:
     args = parser.parse_args()
     if not 1 <= args.limit <= RETENTION_LIMIT:
         parser.error(f"--limit must be between 1 and {RETENTION_LIMIT}")
+    if engine is None:
+        raise SystemExit("Database unavailable; verify the configured SQLite database.")
     try:
         _, readonly = open_admin_db_readonly(engine)
     except LocalAdminDatabaseError as exc:
