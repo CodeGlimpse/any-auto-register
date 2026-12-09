@@ -7,7 +7,7 @@ import warnings
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from core.local_admin_db import configured_backend_is_sqlite
+from core.local_admin_db import configured_backend_is_sync_sqlite
 
 
 def _is_in_memory_sqlite(engine: Engine) -> bool:
@@ -28,8 +28,8 @@ def main() -> None:
         raise SystemExit("Run initialization from an interactive local terminal.")
     try:
         # Refuse external database backends before constructing their engine or loading a driver.
-        if not configured_backend_is_sqlite():
-            raise SystemExit("Administrator initialization requires a local SQLite database.")
+        if not configured_backend_is_sync_sqlite():
+            raise SystemExit("Administrator initialization requires a local SQLite database with a synchronous driver.")
         from api.auth import initialize_admin
         from core.db import engine
     except (OSError, SQLAlchemyError, ValueError):

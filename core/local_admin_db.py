@@ -12,10 +12,13 @@ class LocalAdminDatabaseError(ValueError):
     """Safe configuration error that does not expose a database URL or path."""
 
 
-def configured_backend_is_sqlite() -> bool:
-    """Check the local CLI configuration without loading a database driver."""
+def configured_backend_is_sync_sqlite() -> bool:
+    """Check the synchronous local CLI dialect without loading the DBAPI driver."""
     configured = os.environ.get("DATABASE_URL")
-    return configured is None or make_url(configured).get_backend_name() == "sqlite"
+    if configured is None:
+        return True
+    url = make_url(configured)
+    return url.get_backend_name() == "sqlite" and not url.get_dialect().is_async
 
 
 def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:

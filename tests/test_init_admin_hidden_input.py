@@ -239,8 +239,9 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
 @pytest.mark.parametrize("url", [
     "postgresql+pg8000://fixture:synthetic-only@fixture.invalid/fixture_db",
     "mysql+pymysql://fixture:synthetic-only@fixture.invalid/fixture_db",
+    "sqlite+aiosqlite:///synthetic-local-fixture.sqlite",
 ])
-def test_initializer_rejects_non_sqlite_before_engine_or_prompt(tmp_path, url):
+def test_initializer_rejects_unsupported_driver_before_engine_or_prompt(tmp_path, url):
     import os
     import subprocess
 
@@ -251,12 +252,12 @@ import sys
 
 def deny(event, args):
     if event == "sqlite3.connect" or event.startswith("socket."):
-        raise AssertionError("A non-SQLite URL must not open a database or socket.")
-    if event == "import" and args[0] in ("core.db", "pg8000", "pymysql"):
-        raise AssertionError("A non-SQLite URL must not load the configured engine or driver.")
+        raise AssertionError("An unsupported database URL must not open a database or socket.")
+    if event == "import" and args[0] in ("core.db", "pg8000", "pymysql", "aiosqlite"):
+        raise AssertionError("An unsupported database URL must not load the configured engine or driver.")
 
 def no_prompt(*args, **kwargs):
-    raise AssertionError("A non-SQLite URL must not prompt for a password.")
+    raise AssertionError("An unsupported database URL must not prompt for a password.")
 
 getpass.getpass = no_prompt
 sys.stdin.isatty = lambda: True
@@ -274,5 +275,5 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
     )
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert completed.stderr.strip() == "Administrator initialization requires a local SQLite database."
+    assert completed.stderr.strip() == "Administrator initialization requires a local SQLite database with a synchronous driver."
     assert list(tmp_path.iterdir()) == []

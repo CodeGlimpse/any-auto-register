@@ -90,7 +90,8 @@ def test_local_admin_cli_hides_cyclic_database_paths(tmp_path, module, args, cod
 @pytest.mark.parametrize("database_url", [
     "sqlite://synthetic-mistyped-host/synthetic-local-fixture.sqlite",
     "postgresql+pg8000://fixture:synthetic-only@fixture.invalid/synthetic-local-fixture.sqlite",
-], ids=["malformed-sqlite", "unsupported-backend"])
+    "sqlite+aiosqlite:///synthetic-local-fixture.sqlite",
+], ids=["malformed-sqlite", "unsupported-backend", "async-sqlite"])
 def test_local_admin_cli_handles_invalid_database_configuration(tmp_path, module, args, code, expected, database_url):
     guard = """
 import os
@@ -100,7 +101,7 @@ import sys
 def deny_io(event, args):
     if event == "sqlite3.connect" or event.startswith("socket."):
         raise AssertionError("Invalid configuration must not open a database or socket.")
-    if event == "import" and os.environ["DATABASE_URL"].startswith("postgresql") and args[0] in ("core.db", "pg8000"):
+    if event == "import" and os.environ["DATABASE_URL"].startswith(("postgresql", "sqlite+aiosqlite")) and args[0] in ("core.db", "pg8000", "aiosqlite"):
         raise AssertionError("Unsupported database must be refused before loading its engine or driver.")
 
 sys.addaudithook(deny_io)
