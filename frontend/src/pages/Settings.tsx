@@ -1579,10 +1579,11 @@ function SecurityPanel() {
   const handleRevokeSessions = async (values: { current_password: string }) => {
     setRevokingSessions(true)
     try {
-      await apiFetch('/auth/sessions/revoke-others', {
+      const result = await apiFetch('/auth/sessions/revoke-others', {
         method: 'POST',
         body: JSON.stringify({ current_password: values.current_password }),
       })
+      if (result?.ok !== true) throw new Error('未能确认会话已撤销，请重试')
       msg.success('其他管理员会话和待验证登录已撤销')
     } catch (error) {
       msg.error(error instanceof Error ? error.message : '未能确认会话已撤销，请重试')
