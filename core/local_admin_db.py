@@ -18,10 +18,11 @@ def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
         raise LocalAdminDatabaseError("The local admin command requires an on-disk SQLite database.")
     try:
         database = Path(name).resolve()
-        if not database.is_file():
-            raise LocalAdminDatabaseError("Database file not found; verify that the command uses the application's database.")
-    except OSError:
+        is_file = database.is_file()
+    except (OSError, RuntimeError, ValueError):
         raise LocalAdminDatabaseError("Cannot access the configured SQLite file.") from None
+    if not is_file:
+        raise LocalAdminDatabaseError("Database file not found; verify that the command uses the application's database.")
     readonly = create_engine(
         "sqlite://", creator=lambda: sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
     )
