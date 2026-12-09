@@ -1610,10 +1610,11 @@ function SecurityPanel() {
   const handleEnableTotp = async (values: { code: string; current_password: string }) => {
     setLoading(true)
     try {
-      await apiFetch('/auth/2fa/enable', {
+      const result = await apiFetch('/auth/2fa/enable', {
         method: 'POST',
         body: JSON.stringify({ secret: totpSecret, code: values.code, current_password: values.current_password }),
       })
+      if (result?.ok !== true) throw new Error('未能确认双因素认证已启用，请刷新后核对状态')
       returnToLogin()
     } catch (e: any) {
       msg.error(e.message)
@@ -1626,10 +1627,11 @@ function SecurityPanel() {
   const handleDisableTotp = async (values: { code: string; current_password: string }) => {
     setLoading(true)
     try {
-      await apiFetch('/auth/2fa/disable', {
+      const result = await apiFetch('/auth/2fa/disable', {
         method: 'POST',
         body: JSON.stringify({ code: values.code, current_password: values.current_password }),
       })
+      if (result?.ok !== true) throw new Error('未能确认双因素认证已关闭，请刷新后核对状态')
       returnToLogin()
     } catch (e: any) {
       msg.error(e.message)
