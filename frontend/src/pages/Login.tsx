@@ -134,12 +134,14 @@ function LoginContent() {
               label="验证码"
               rules={[
                 { required: true, message: '请输入验证码' },
-                { len: 6, message: '验证码为 6 位数字' },
+                { pattern: /^[0-9]{6}$/, message: '验证码为 6 位数字' },
               ]}
             >
               <Input
                 prefix={<SafetyCertificateOutlined />}
                 placeholder="000000"
+                inputMode="numeric"
+                autoComplete="one-time-code"
                 size="large"
                 maxLength={6}
                 style={{ letterSpacing: 6, textAlign: 'center' }}
