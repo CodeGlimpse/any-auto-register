@@ -70,7 +70,7 @@ function LoginContent() {
         body: JSON.stringify({ temp_token: tempToken, code: values.code }),
         signal: request.signal,
       })
-      const data = await res.json()
+      const data = await res.json().catch(() => null)
       // An already processed response can arrive after cancellation. It
       // must not replace the newer challenge or install a browser session.
       if (totpRequest.current !== request) return
@@ -79,7 +79,11 @@ function LoginContent() {
           setTempToken('')
           setStep('password')
         }
-        throw new Error(data.detail || '验证失败')
+        const detail = typeof data?.detail === 'string' ? data.detail : ''
+        throw new Error(detail || (res.status === 401 ? '验证会话已失效，请重新输入密码' : '暂时无法验证，请稍后重试'))
+      }
+      if (typeof data?.access_token !== 'string' || !data.access_token.trim()) {
+        throw new Error('验证返回不完整，请稍后重试')
       }
       setToken(data.access_token)
       window.location.href = '/'
