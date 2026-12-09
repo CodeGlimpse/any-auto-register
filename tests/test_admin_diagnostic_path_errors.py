@@ -141,3 +141,75 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         assert expected in result.stdout and not result.stderr
     else:
         assert expected in result.stderr and not result.stdout
+
+
+@pytest.mark.parametrize(
+    "module, args, expected_code",
+    [
+        ("scripts.admin_security_check", ["--json"], 2),
+        ("scripts.admin_security_check", ["--json", "--filesystem-only"], 2),
+        ("scripts.admin_security_events", [], 1),
+    ],
+)
+@pytest.mark.skipif(os.name != "posix", reason="POSIX filename containing a colon")
+def test_local_checks_do_not_read_a_literal_path_instead_of_an_explicit_sqlite_uri(
+    tmp_path, module, args, expected_code,
+):
+    import sqlite3
+
+    expected_db = tmp_path / "fixture-service.sqlite"
+    unrelated_db = tmp_path / "file:fixture-service.sqlite"
+    for path, event in (
+        (expected_db, "admin_initialized"),
+        (unrelated_db, "password_changed"),
+    ):
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE admin_security_events (id INTEGER PRIMARY KEY, occurred_at TEXT, kind TEXT)")
+            db.execute("INSERT INTO admin_security_events VALUES (?, ?, ?)", (1, "2026-01-01T00:00:00+00:00", event))
+        path.chmod(0o600)
+    before = {path: path.read_bytes() for path in (expected_db, unrelated_db)}
+
+    guard = """
+import runpy
+import sys
+
+def deny_io(event, args):
+    if event == 'sqlite3.connect' or event.startswith('socket.'):
+        raise AssertionError('An unsupported URI must not be opened by a local diagnostic.')
+
+sys.addaudithook(deny_io)
+sys.argv = sys.argv[1:]
+runpy.run_module(sys.argv[0], run_name='__main__')
+"""
+    env = {
+        "DATABASE_URL": "sqlite:///file:fixture-service.sqlite?mode=rw&uri=y",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PATH": os.environ.get("PATH", os.defpath),
+    }
+    # The application driver opens the URI target, not the colon-prefixed file.
+    service = create_engine(env["DATABASE_URL"])
+    current = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        with service.connect() as connection:
+            assert connection.exec_driver_sql("SELECT kind FROM admin_security_events").scalar_one() == "admin_initialized"
+    finally:
+        service.dispose()
+        os.chdir(current)
+    result = subprocess.run(
+        [sys.executable, "-c", guard, module, *args],
+        cwd=tmp_path, env=env, text=True, capture_output=True, timeout=10,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == expected_code
+    for raw in ("Traceback", "fixture-service.sqlite", "admin_initialized", "password_changed"):
+        assert raw not in output
+    if expected_code == 2:
+        assert json.loads(result.stdout)["database"] == "unsupported_sqlite_uri"
+        assert not result.stderr
+    else:
+        assert "SQLite URI filenames" in result.stderr and "plain SQLite file path" in result.stderr
+        assert not result.stdout
+    assert {path: path.read_bytes() for path in before} == before
+    assert set(tmp_path.iterdir()) == set(before)

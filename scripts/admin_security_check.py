@@ -13,6 +13,7 @@ from sqlmodel import Session
 from core.admin_security_events import AdminSecurityEvent
 from core.local_admin_db import (
     LocalAdminDatabaseError,
+    UnsupportedAdminSQLiteURIError,
     configured_backend_is_sync_sqlite,
     load_configured_admin_engine,
     open_admin_db_readonly,
@@ -92,6 +93,8 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
     }
     try:
         database, readonly = open_admin_db_readonly(engine)
+    except UnsupportedAdminSQLiteURIError:
+        return {**results, "database": "unsupported_sqlite_uri"}, 2
     except (LocalAdminDatabaseError, OSError):
         return {**results, "database": "unavailable"}, 2
     try:
@@ -148,6 +151,8 @@ def main() -> None:
     else:
         for key, value in results.items():
             print(f"{key}: {value}")
+        if results.get("database") == "unsupported_sqlite_uri":
+            print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
         print("POSIX mode metadata only: ACLs and higher ancestor directories are not checked.")

@@ -5,11 +5,16 @@ import sqlite3
 from pathlib import Path
 
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.util import asbool
 from sqlmodel import create_engine
 
 
 class LocalAdminDatabaseError(ValueError):
     """Safe configuration error that does not expose a database URL or path."""
+
+
+class UnsupportedAdminSQLiteURIError(LocalAdminDatabaseError):
+    """An explicit SQLite URI has connection semantics these checks cannot preserve."""
 
 
 def configured_backend_is_sync_sqlite() -> bool:
@@ -35,6 +40,13 @@ def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
     name = engine.url.database
     if engine.dialect.name != "sqlite" or not name or name == ":memory:":
         raise LocalAdminDatabaseError("The local admin command requires an on-disk SQLite database.")
+    # SQLAlchemy passes URI-enabled filenames and options to SQLite rather
+    # than treating url.database as the literal filesystem path. Never
+    # inspect or open a possibly different file by dropping those semantics.
+    if asbool(engine.url.query.get("uri", False)):
+        raise UnsupportedAdminSQLiteURIError(
+            "SQLite URI filenames are not supported by local read-only diagnostics; use a plain SQLite file path."
+        )
     try:
         database = Path(name).resolve()
         is_file = database.is_file()
