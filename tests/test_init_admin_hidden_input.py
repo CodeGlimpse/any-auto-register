@@ -137,3 +137,52 @@ def test_existing_initialized_refusal_remains_actionable(admin_cli, monkeypatch,
         module.main()
     assert capsys.readouterr().out == ""
     initialize.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ('interactive', 'expected'),
+    [
+        (False, 'Run initialization from an interactive local terminal.'),
+        (True, 'Database unavailable; verify the configured application database.'),
+    ],
+)
+def test_invalid_database_configuration_fails_before_hidden_prompt(tmp_path, interactive, expected):
+    import os
+    import subprocess
+
+    # Preserve the real CLI and database engine imports. Only the terminal flag
+    # is controlled so this remains deterministic without an actual console.
+    guard = '''
+import getpass
+import runpy
+import sys
+
+def no_prompt(*args, **kwargs):
+    raise AssertionError('Invalid configuration must not prompt for a password.')
+
+def deny_io(event, args):
+    if event == 'sqlite3.connect' or event.startswith('socket.'):
+        raise AssertionError('Invalid configuration must not open a database or socket.')
+
+getpass.getpass = no_prompt
+sys.stdin.isatty = lambda: sys.argv[1] == 'tty'
+sys.addaudithook(deny_io)
+runpy.run_module('scripts.init_admin', run_name='__main__')
+'''
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        'DATABASE_URL': 'sqlite://synthetic-invalid-host/synthetic-private-fixture.sqlite',
+        'PYTHONPATH': str(root),
+        'PYTHONDONTWRITEBYTECODE': '1',
+    }
+    for name in ('PATH', 'SystemRoot'):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    completed = subprocess.run(
+        [sys.executable, '-c', guard, 'tty' if interactive else 'pipe'],
+        cwd=tmp_path, env=env, text=True, capture_output=True, timeout=10,
+    )
+    assert completed.returncode == 1
+    assert completed.stdout == ''
+    assert completed.stderr.strip() == expected
+    assert list(tmp_path.iterdir()) == []

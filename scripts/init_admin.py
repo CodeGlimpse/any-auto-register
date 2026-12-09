@@ -5,12 +5,14 @@ import warnings
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from api.auth import initialize_admin
-
 
 def main() -> None:
     if not sys.stdin.isatty():
         raise SystemExit("Run initialization from an interactive local terminal.")
+    try:
+        from api.auth import initialize_admin
+    except (OSError, SQLAlchemyError, ValueError):
+        raise SystemExit("Database unavailable; verify the configured application database.") from None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", GetPassWarning)
