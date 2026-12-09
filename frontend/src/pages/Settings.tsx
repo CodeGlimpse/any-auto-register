@@ -1514,6 +1514,8 @@ type TotpSetupState = 'idle' | 'setup'
 function SecurityPanel() {
   const { message: msg } = App.useApp()
   const [status, setStatus] = useState<{ has_password: boolean; has_totp: boolean } | null>(null)
+  const [statusLoadFailed, setStatusLoadFailed] = useState(false)
+  const statusRequest = useRef(0)
   const [loading, setLoading] = useState(false)
   const [revokingSessions, setRevokingSessions] = useState(false)
   const [sessionForm] = Form.useForm<{ current_password: string }>()
@@ -1527,13 +1529,27 @@ function SecurityPanel() {
   const [totpUri, setTotpUri] = useState('')
 
   const loadStatus = async () => {
+    const request = ++statusRequest.current
+    setStatus(null)
+    setStatusLoadFailed(false)
     try {
       const s = await apiFetch('/auth/status')
-      setStatus(s)
-    } catch {}
+      // The unconfigured response may omit the authenticated-only factor flag.
+      if (typeof s?.has_password !== 'boolean' || (s.has_password && typeof s.has_totp !== 'boolean')) {
+        throw new Error('Invalid administrator status')
+      }
+      if (request === statusRequest.current) {
+        setStatus({ has_password: s.has_password, has_totp: s.has_totp === true })
+      }
+    } catch {
+      if (request === statusRequest.current) setStatusLoadFailed(true)
+    }
   }
 
-  useEffect(() => { loadStatus() }, [])
+  useEffect(() => {
+    void loadStatus()
+    return () => { statusRequest.current += 1 }
+  }, [])
 
   const returnToLogin = () => {
     localStorage.removeItem('auth_token')
@@ -1626,14 +1642,29 @@ function SecurityPanel() {
       <Card
         title="访问密码保护"
         extra={
-          status?.has_password
-            ? <Tag color="green"><CheckCircleOutlined /> 已启用</Tag>
-            : <Tag color="default"><CloseCircleOutlined /> 未启用</Tag>
+          status === null
+            ? (
+              <Tag role="status" color={statusLoadFailed ? 'orange' : 'default'}>
+                {statusLoadFailed ? '无法读取状态' : '正在读取状态'}
+              </Tag>
+            )
+            : status.has_password
+              ? <Tag color="green"><CheckCircleOutlined /> 已启用</Tag>
+              : <Tag color="default"><CloseCircleOutlined /> 未启用</Tag>
         }
       >
         <Typography.Text type="secondary">
           管理后台必须使用密码，不能从网页关闭认证。修改密码或双因素设置后，所有管理员会话都会失效。
         </Typography.Text>
+        {statusLoadFailed && (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="warning"
+            showIcon
+            message="暂时无法读取管理员密码保护状态。"
+            action={<Button size="small" onClick={() => void loadStatus()}>重试</Button>}
+          />
+        )}
       </Card>
 
       {status?.has_password && (
