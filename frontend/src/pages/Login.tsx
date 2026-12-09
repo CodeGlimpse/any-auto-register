@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
+import type { InputRef } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
 import { setToken } from '@/lib/utils'
 import { darkTheme } from '@/theme'
@@ -14,9 +15,17 @@ function LoginContent() {
       .then(s => setSetupRequired(s.has_password === false)).catch(() => {})
   }, [])
   const [step, setStep] = useState<Step>('password')
+  const previousStep = useRef(step)
+  const activeInput = useRef<InputRef>(null)
   const [tempToken, setTempToken] = useState('')
   const [loading, setLoading] = useState(false)
   const totpRequest = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (previousStep.current === step) return
+    previousStep.current = step
+    activeInput.current?.focus()
+  }, [step])
 
   useEffect(() => () => {
     const pending = totpRequest.current
@@ -128,7 +137,7 @@ function LoginContent() {
             </div>
           }
         >
-          <Form layout="vertical" onFinish={handleTotp} requiredMark={false}>
+          <Form key="verification-entry" layout="vertical" onFinish={handleTotp} requiredMark={false}>
             <Form.Item
               name="code"
               label="验证码"
@@ -138,6 +147,7 @@ function LoginContent() {
               ]}
             >
               <Input
+                ref={activeInput}
                 prefix={<SafetyCertificateOutlined />}
                 placeholder="000000"
                 inputMode="numeric"
@@ -184,13 +194,13 @@ function LoginContent() {
             初始化管理员密码（Docker 请见 README），然后刷新本页。
           </Typography.Paragraph>
         ) : (
-        <Form layout="vertical" onFinish={handleLogin} requiredMark={false}>
+        <Form key="password-entry" layout="vertical" onFinish={handleLogin} requiredMark={false}>
           <Form.Item
             name="password"
             label="密码"
             rules={[{ required: true, message: '请输入密码' }]}
           >
-            <Input.Password prefix={<LockOutlined />} placeholder="请输入访问密码" size="large" />
+            <Input.Password ref={activeInput} prefix={<LockOutlined />} placeholder="请输入访问密码" size="large" />
           </Form.Item>
           <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
             <Button type="primary" htmlType="submit" block size="large" loading={loading}>
