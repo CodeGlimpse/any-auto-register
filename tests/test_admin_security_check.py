@@ -51,6 +51,48 @@ def test_local_diagnostic_distinguishes_ready_and_review(tmp_path, monkeypatch, 
     engine.dispose()
 
 
+@pytest.mark.parametrize(("stored_hash", "secret", "hash_status", "totp_status"), (
+    (b"fixture verifier blob", "", "unsupported", "not_configured"),
+    ("", b"MZXW6===", "not_configured", "invalid_configuration"),
+    ("", 25, "not_configured", "invalid_configuration"),
+    (None, None, "unsupported", "invalid_configuration"),
+))
+def test_self_check_json_classifies_nontext_admin_metadata(
+    monkeypatch, tmp_path, capsys, stored_hash, secret, hash_status, totp_status
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    lifecycle = []
+    mock_db = object()
+    readonly = SimpleNamespace(dispose=lambda: lifecycle.append("disposed"))
+    db_path = tmp_path / "must-never-be-created.sqlite"
+    monkeypatch.setattr(check, "open_admin_db_readonly", lambda _: (db_path, readonly))
+    monkeypatch.setattr(check, "_filesystem_status", lambda _: {"db_file_mode": "owner_only"})
+    monkeypatch.setattr(check, "_idle_status", lambda: "disabled")
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    tables = [check.AdminSession.__tablename__, check.AdminSecurityEvent.__tablename__, ConfigItem.__tablename__]
+    monkeypatch.setattr(check, "inspect", lambda db: SimpleNamespace(get_table_names=lambda: tables))
+    monkeypatch.setattr(check, "Session", lambda db: nullcontext(mock_db))
+    monkeypatch.setattr(check, "_config", lambda db, key: {
+        "auth_password_hash": stored_hash, "auth_totp_secret": secret,
+    }[key])
+    monkeypatch.setattr("sys.argv", ["admin_security_check", "--json"])
+
+    with pytest.raises(SystemExit) as exited:
+        check.main()
+    assert exited.value.code == 1
+    output = capsys.readouterr()
+    assert not output.err
+    assert "fixture verifier blob" not in output.out and "MZXW6===" not in output.out
+    state = json.loads(output.out)
+    assert state["database"] == "read_only"
+    assert state["password_hash"] == hash_status
+    assert state["totp"] == totp_status
+    assert state["session_table"] == state["audit_table"] == "present"
+    assert lifecycle == ["disposed"] and not db_path.exists()
+
+
 def test_legacy_or_incomplete_database_is_flagged(tmp_path, monkeypatch):
     filename = tmp_path / "legacy.sqlite"
     engine = create_engine(f"sqlite:///{filename}")

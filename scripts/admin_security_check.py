@@ -94,8 +94,14 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         results["audit_table"] = "present" if AdminSecurityEvent.__tablename__ in tables else "missing"
         if ConfigItem.__tablename__ in tables:
             with Session(readonly) as db:
-                results["password_hash"] = password_hash_scheme(_config(db, "auth_password_hash"))
-                results["totp"] = admin_totp_configuration(_config(db, "auth_totp_secret"))
+                stored_hash = _config(db, "auth_password_hash")
+                secret = _config(db, "auth_totp_secret")
+                results["password_hash"] = (
+                    password_hash_scheme(stored_hash) if isinstance(stored_hash, str) else "unsupported"
+                )
+                results["totp"] = (
+                    admin_totp_configuration(secret) if isinstance(secret, str) else "invalid_configuration"
+                )
         else:
             results["password_hash"] = "unknown"
             results["totp"] = "unknown"
