@@ -18,6 +18,8 @@ def main() -> None:
         raise SystemExit(
             "Cannot hide password input. Run initialization in a local terminal that supports hidden input."
         ) from None
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("Canceled; no administrator password was initialized.") from None
     if password != repeated:
         raise SystemExit("Passwords do not match.")
     try:

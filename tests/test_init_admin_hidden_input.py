@@ -80,3 +80,20 @@ def test_matching_hidden_entries_initialize_once(admin_cli, monkeypatch, capsys)
     assert prompt.call_count == 2
     initialize.assert_called_once_with(synthetic_password)
     assert capsys.readouterr().out.strip() == "Management password initialized."
+
+
+@pytest.mark.parametrize("abort", [EOFError, KeyboardInterrupt])
+@pytest.mark.parametrize("prompt_number", [1, 2])
+def test_canceling_a_hidden_prompt_never_initializes(admin_cli, monkeypatch, abort, prompt_number):
+    module, stdin, initialize = admin_cli
+    responses = ["synthetic-admin-only-input"] * (prompt_number - 1) + [abort()]
+    prompt = Mock(side_effect=responses)
+    monkeypatch.setattr(module, "getpass", prompt)
+    with pytest.raises((SystemExit, EOFError, KeyboardInterrupt)) as raised:
+        module.main()
+    assert isinstance(raised.value, SystemExit)
+    assert str(raised.value) == "Canceled; no administrator password was initialized."
+    assert raised.value.__suppress_context__
+    assert prompt.call_count == prompt_number
+    stdin.readline.assert_not_called()
+    initialize.assert_not_called()
