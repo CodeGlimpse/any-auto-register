@@ -15,7 +15,8 @@ import {
 } from '@ant-design/icons'
 import { parseBooleanConfigValue } from '@/lib/configValueParsers'
 import MailImportPanel from '@/components/settings/MailImportPanel'
-import { apiFetch } from '@/lib/utils'
+import { requireAdminPasswordChangeReceipt } from '@/lib/adminPasswordChangeReceipt'
+import { apiFetch, getToken } from '@/lib/utils'
 
 function resolveEffectiveMailProvider(mailProvider: string, mailImportSource: string) {
   if (mailProvider !== 'mail_import') return mailProvider
@@ -1563,13 +1564,15 @@ function SecurityPanel() {
     }
     setLoading(true)
     try {
-      await apiFetch('/auth/change-password', {
+      const submittedToken = getToken()
+      await requireAdminPasswordChangeReceipt(() => apiFetch('/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ current_password: values.current_password, new_password: values.new_password }),
-      })
-      returnToLogin()
-    } catch (e: any) {
-      msg.error(e.message)
+      }))
+      // This receipt belongs to the session that submitted the change.
+      if (getToken() === submittedToken) returnToLogin()
+    } catch (error) {
+      msg.error(error instanceof Error ? error.message : '未能确认密码是否已更新')
     } finally {
       pwForm.resetFields()
       setLoading(false)
