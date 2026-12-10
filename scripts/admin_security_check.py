@@ -16,6 +16,7 @@ from core.admin_security_events import AdminSecurityEvent
 from core.local_admin_db import (
     SQLITE_ROLLBACK_REQUIRED_MESSAGE,
     LocalAdminDatabaseError,
+    NonRegularAdminSQLitePathError,
     UnavailableAdminSQLiteWALSidecarsError,
     UnsupportedAdminSQLiteURIError,
     admin_readonly_needs_rollback,
@@ -137,6 +138,8 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         database, readonly = open_admin_db_readonly(engine)
     except UnsupportedAdminSQLiteURIError:
         return {**results, "database": "unsupported_sqlite_uri"}, 2
+    except NonRegularAdminSQLitePathError:
+        return {**results, "database": "unavailable", "database_reason": "not_regular_file"}, 2
     except (LocalAdminDatabaseError, OSError):
         return {**results, "database": "unavailable"}, 2
     try:
@@ -207,6 +210,8 @@ def main() -> None:
     else:
         for key, value in results.items():
             print(f"{key}: {value}")
+        if results.get("database_reason") == "not_regular_file":
+            print(str(NonRegularAdminSQLitePathError()))
         if results.get("database") == "unsupported_sqlite_uri":
             print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("database") == "wal_sidecars_unavailable":

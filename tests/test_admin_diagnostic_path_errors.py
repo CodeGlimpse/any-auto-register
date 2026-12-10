@@ -231,6 +231,52 @@ def _run_local_operator_check(path, module, args):
     )
 
 
+@pytest.mark.parametrize(("module", "args", "code"), [
+    ("scripts.admin_security_check", ["--json"], 2),
+    ("scripts.admin_security_check", ["--json", "--filesystem-only"], 2),
+    ("scripts.admin_security_check", [], 2),
+    ("scripts.admin_security_events", [], 1),
+])
+def test_existing_directory_is_distinguished_from_a_missing_database(tmp_path, module, args, code):
+    directory = tmp_path / "synthetic-private-directory.sqlite"
+    directory.mkdir()
+    guard = """
+import runpy
+import sys
+
+def deny_sqlite_or_sockets(event, args):
+    if event == "sqlite3.connect" or event.startswith("socket."):
+        raise AssertionError("A directory configured as SQLite must not be opened.")
+
+sys.addaudithook(deny_sqlite_or_sockets)
+sys.argv = sys.argv[1:]
+runpy.run_module(sys.argv[0], run_name="__main__")
+"""
+    env = {
+        "DATABASE_URL": f"sqlite:///{directory.as_posix()}",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **{key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ},
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", guard, module, *args],
+        cwd=tmp_path, env=env, text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == code
+    output = result.stdout + result.stderr
+    assert all(raw not in output for raw in ("Traceback", directory.name, "Database file not found"))
+    assert list(tmp_path.iterdir()) == [directory] and list(directory.iterdir()) == []
+    if "--json" in args:
+        assert not result.stderr
+        report = json.loads(result.stdout)
+        assert report["database"] == "unavailable"
+        assert report["database_reason"] == "not_regular_file"
+    elif module == "scripts.admin_security_events":
+        assert not result.stdout and "must point to a regular file" in result.stderr
+    else:
+        assert not result.stderr and "must point to a regular file" in result.stdout
+
+
 def _add_wal_fixture_event(db):
     db.execute("CREATE TABLE admin_security_events (id INTEGER PRIMARY KEY, occurred_at TEXT, kind TEXT)")
     db.execute("INSERT INTO admin_security_events VALUES (?, ?, ?)", (1, "2026-01-01T00:00:00+00:00", "admin_initialized"))

@@ -18,6 +18,13 @@ class UnsupportedAdminSQLiteURIError(LocalAdminDatabaseError):
     """An explicit SQLite URI has connection semantics these checks cannot preserve."""
 
 
+class NonRegularAdminSQLitePathError(LocalAdminDatabaseError):
+    """The configured path exists but is not a regular database file."""
+
+    def __init__(self) -> None:
+        super().__init__("The configured SQLite path must point to a regular file, not a directory or other file type.")
+
+
 class UnavailableAdminSQLiteWALSidecarsError(LocalAdminDatabaseError):
     """The WAL companions cannot be confirmed as existing regular files."""
 
@@ -98,11 +105,13 @@ def open_admin_db_readonly(engine: Engine) -> tuple[Path, Engine]:
         )
     try:
         database = Path(name).resolve()
-        is_file = database.is_file()
+        mode = database.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        raise LocalAdminDatabaseError("Database file not found; verify that the command uses the application's database.") from None
     except (OSError, RuntimeError, ValueError):
         raise LocalAdminDatabaseError("Cannot access the configured SQLite file.") from None
-    if not is_file:
-        raise LocalAdminDatabaseError("Database file not found; verify that the command uses the application's database.")
+    if not stat.S_ISREG(mode):
+        raise NonRegularAdminSQLitePathError()
     readonly = create_engine(
         "sqlite://", creator=lambda: _connect_admin_readonly(database),
     )
