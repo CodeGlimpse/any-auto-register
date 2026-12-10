@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentRef, type MouseEvent } from 'react'
 import { App, Card, Form, Input, Select, Button, message, Tabs, Space, Tag, Typography, Modal, QRCode, Switch, Alert } from 'antd'
 import {
   SaveOutlined,
@@ -1532,6 +1532,18 @@ function SecurityPanel() {
   const [totpSetupState, setTotpSetupState] = useState<TotpSetupState>('idle')
   const [totpSecret, setTotpSecret] = useState('')
   const [totpUri, setTotpUri] = useState('')
+  const totpSetupButton = useRef<ComponentRef<typeof Button>>(null)
+  const totpSetupInstructions = useRef<HTMLHeadingElement>(null)
+  const totpFocusSource = useRef<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    const source = totpFocusSource.current
+    totpFocusSource.current = null
+    // Only replace focus lost when our control unmounted; never take moved focus.
+    if (!source || source.isConnected || document.activeElement !== document.body) return
+    const destination = totpSetupState === 'setup' ? totpSetupInstructions.current : totpSetupButton.current
+    destination?.focus()
+  }, [totpSetupState])
 
   const loadStatus = async (retry = false) => {
     if (retry && statusRetryBusy.current) return
@@ -1619,18 +1631,30 @@ function SecurityPanel() {
     }
   }
 
-  const handleSetupTotp = async () => {
+  const handleSetupTotp = async (event: MouseEvent<HTMLElement>) => {
+    const opener = event.currentTarget
     setLoading(true)
     try {
       const d = await apiFetch('/auth/2fa/setup')
       setTotpSecret(d.secret)
       setTotpUri(d.uri)
+      totpFocusSource.current = document.activeElement === opener ? opener : null
       setTotpSetupState('setup')
     } catch (e: any) {
       msg.error(e.message)
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleCancelTotp = (event: MouseEvent<HTMLElement>) => {
+    if (loading) return
+    const cancel = event.currentTarget
+    totpFocusSource.current = document.activeElement === cancel ? cancel : null
+    codeForm.resetFields()
+    setTotpSecret('')
+    setTotpUri('')
+    setTotpSetupState('idle')
   }
 
   const handleEnableTotp = async (values: { code: string; current_password: string }) => {
@@ -1765,13 +1789,13 @@ function SecurityPanel() {
                 <Typography.Text type="secondary">
                   启用后，登录时除密码外还需输入验证器 App 中的 6 位验证码，大幅提升安全性。
                 </Typography.Text>
-                <Button type="primary" loading={loading} onClick={handleSetupTotp} icon={<SafetyOutlined />}>
+                <Button ref={totpSetupButton} type="primary" loading={loading} onClick={handleSetupTotp} icon={<SafetyOutlined />}>
                   开启双因素认证
                 </Button>
               </Space>
             ) : (
               <Space direction="vertical" style={{ width: '100%' }}>
-                <Typography.Text strong>1. 用验证器 App 扫描下方二维码</Typography.Text>
+                <h4 ref={totpSetupInstructions} tabIndex={-1} style={{ margin: 0 }}>1. 用验证器 App 扫描下方二维码</h4>
                 <div style={{ display: 'flex', gap: 24, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                   <QRCode value={totpUri} size={180} />
                   <div style={{ flex: 1 }}>
@@ -1793,7 +1817,7 @@ function SecurityPanel() {
                     <Button type="primary" htmlType="submit" loading={loading}>确认启用</Button>
                   </Form.Item>
                   <Form.Item>
-                    <Button disabled={loading} onClick={() => { if (loading) return; codeForm.resetFields(); setTotpSecret(''); setTotpUri(''); setTotpSetupState('idle') }}>取消</Button>
+                    <Button disabled={loading} onClick={handleCancelTotp}>取消</Button>
                   </Form.Item>
                 </Form>
               </Space>
