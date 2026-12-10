@@ -13,6 +13,7 @@ import {
   PlusOutlined,
   LockOutlined,
 } from '@ant-design/icons'
+import type { InputRef } from 'antd'
 import { parseBooleanConfigValue } from '@/lib/configValueParsers'
 import MailImportPanel from '@/components/settings/MailImportPanel'
 import { requireAdminPasswordChangeReceipt } from '@/lib/adminPasswordChangeReceipt'
@@ -1524,6 +1525,18 @@ function SecurityPanel() {
   const [loading, setLoading] = useState(false)
   const [revokingSessions, setRevokingSessions] = useState(false)
   const [sessionForm] = Form.useForm<{ current_password: string }>()
+  const sessionPasswordInput = useRef<InputRef>(null)
+  const sessionFailureFocusSource = useRef<HTMLInputElement | null>(null)
+  const [sessionFailureFocusRequest, setSessionFailureFocusRequest] = useState(0)
+
+  useLayoutEffect(() => {
+    const source = sessionFailureFocusSource.current
+    sessionFailureFocusSource.current = null
+    // resetFields remounts the input; only replace focus lost in that remount.
+    if (source && !source.isConnected && document.activeElement === document.body) {
+      sessionPasswordInput.current?.focus()
+    }
+  }, [sessionFailureFocusRequest])
 
   const [pwForm] = Form.useForm()
   const [codeForm] = Form.useForm()
@@ -1616,6 +1629,8 @@ function SecurityPanel() {
 
   const handleRevokeSessions = async (values: { current_password: string }) => {
     setRevokingSessions(true)
+    const submittedToken = getToken()
+    let failed = false
     try {
       const result = await apiFetch('/auth/sessions/revoke-others', {
         method: 'POST',
@@ -1624,8 +1639,14 @@ function SecurityPanel() {
       if (result?.ok !== true) throw new Error('未能确认会话已撤销，请重试')
       msg.success('其他管理员会话和待验证登录已撤销')
     } catch (error) {
+      failed = true
       msg.error(error instanceof Error ? error.message : '未能确认会话已撤销，请重试')
     } finally {
+      const field = sessionPasswordInput.current?.input
+      if (failed && field && document.activeElement === field && getToken() === submittedToken) {
+        sessionFailureFocusSource.current = field
+        setSessionFailureFocusRequest(current => current + 1)
+      }
       sessionForm.resetFields()
       setRevokingSessions(false)
     }
@@ -1737,7 +1758,7 @@ function SecurityPanel() {
             </Typography.Paragraph>
             <Form form={sessionForm} name="admin_session_revocation" layout="vertical" onFinish={handleRevokeSessions} requiredMark={false} style={{ maxWidth: 360 }}>
               <Form.Item name="current_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
-                <Input.Password autoComplete="current-password" />
+                <Input.Password ref={sessionPasswordInput} autoComplete="current-password" />
               </Form.Item>
               <Button danger htmlType="submit" loading={revokingSessions}>撤销其他会话</Button>
             </Form>
