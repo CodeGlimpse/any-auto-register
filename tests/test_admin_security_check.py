@@ -420,3 +420,111 @@ def test_security_check_requires_review_when_filesystem_modes_are_not_checked(tm
             assert "Filesystem permissions were not checked on this platform." in output.out
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("variant,expected_hash,expected_totp,note", [
+    ("plain", "legacy_sha256", "not_configured", None),
+    ("first", "not_configured", "not_configured", "utf8_bom_first_password_hash_ignored"),
+    ("export-first", "not_configured", "not_configured", "utf8_bom_first_password_hash_ignored"),
+    ("comment", "legacy_sha256", "not_configured", None),
+    ("env-override", "legacy_sha256", "not_configured", None),
+    ("db-override", "legacy_sha256", "not_configured", None),
+    ("db-empty", "not_configured", "not_configured", None),
+    ("invalid-prefix", "not_configured", "not_configured", None),
+    ("factor-first", "legacy_sha256", "not_configured", "utf8_bom_first_totp_ignored"),
+])
+def test_self_check_explains_only_unoverridden_first_admin_key_after_utf8_bom(
+    tmp_path, variant, expected_hash, expected_totp, note,
+):
+    import codecs
+    import sqlite3
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    source = tmp_path / "fixture.env"
+    verifier = "a" * 64
+    factor = "JBSWY3DPEHPK3PXP"
+    key_value = f"AUTH_PASSWORD_HASH={verifier}\r\n".encode()
+    options = {
+        "plain": key_value,
+        "export-first": codecs.BOM_UTF8 + b"  export " + key_value,
+        "comment": codecs.BOM_UTF8 + b"# local settings\r\n" + key_value,
+        "invalid-prefix": codecs.BOM_UTF16_LE + key_value.decode().encode("utf-16-le"),
+        "factor-first": codecs.BOM_UTF8 + f"AUTH_TOTP_SECRET={factor}\r\n".encode() + key_value,
+    }
+    source.write_bytes(options.get(variant, codecs.BOM_UTF8 + key_value))
+    database = tmp_path / "fixture.sqlite"
+    with sqlite3.connect(database) as storage:
+        storage.execute("CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT)")
+        if variant.startswith("db-"):
+            value = "" if variant == "db-empty" else verifier
+            storage.execute("INSERT INTO configs VALUES ('auth_password_hash', ?)", (value,))
+    database.chmod(0o600)
+    before = database.read_bytes()
+    run = """
+import runpy
+import sys
+from pathlib import Path
+from core import config_store
+
+def deny_network(event, args):
+    if event.startswith("socket."):
+        raise AssertionError("The local admin diagnostic must not access the network.")
+
+config_store._ENV_FILE = Path(sys.argv.pop(1))
+sys.addaudithook(deny_network)
+runpy.run_module("scripts.admin_security_check", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "WINDIR") if name in os.environ}
+    env.update(DATABASE_URL=f"sqlite:///{database}", PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+    if variant == "env-override":
+        env["AUTH_PASSWORD_HASH"] = verifier
+
+    def diagnostic(*options):
+        return subprocess.run(
+            [sys.executable, "-c", run, str(source), *options],
+            cwd=tmp_path, env=env, text=True, capture_output=True, timeout=15,
+        )
+
+    json_output = diagnostic("--json")
+    assert json_output.returncode == 1 and not json_output.stderr
+    results = json.loads(json_output.stdout)
+    assert results["database"] == "read_only"
+    assert results["password_hash"] == expected_hash
+    assert results["totp"] == expected_totp
+    assert results.get("admin_env_encoding") == note
+    assert all(value not in json_output.stdout for value in (verifier, factor, str(source), str(database)))
+    if variant in ("first", "plain"):
+        plain_output = diagnostic()
+        assert plain_output.returncode == 1 and not plain_output.stderr
+        assert ("Save .env as UTF-8 without a BOM" in plain_output.stdout) is (note is not None)
+        assert all(value not in plain_output.stdout for value in (verifier, factor, str(source), str(database)))
+    assert database.read_bytes() == before
+    assert sorted(tmp_path.iterdir()) == [source, database]
+
+
+def test_admin_bom_diagnostic_never_reads_the_setting_value():
+    from codecs import BOM_UTF8
+    from io import BytesIO
+
+    prefix = BOM_UTF8 + b"AUTH_PASSWORD_HASH="
+    reads = []
+
+    class KeyOnlyStream(BytesIO):
+        def read(self, size=-1):
+            assert 0 < size <= len(prefix) - self.tell()
+            reads.append(size)
+            return super().read(size)
+
+    class KeyOnlyPath:
+        def is_file(self):
+            return True
+
+        def open(self, mode, *, buffering):
+            assert mode == "rb" and buffering == 0
+            return KeyOnlyStream(prefix)
+
+    assert check._first_admin_setting_after_bom(KeyOnlyPath()) == ("auth_password_hash", "password_hash")
+    assert sum(reads) == len(prefix)

@@ -1,5 +1,6 @@
 """Check local administrator security settings without starting the service."""
 import argparse
+from codecs import BOM_UTF8
 import ipaddress
 import json
 import os
@@ -9,7 +10,7 @@ from pathlib import Path
 from sqlalchemy import Table, inspect
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from core.admin_security_events import AdminSecurityEvent
 from core.local_admin_db import (
@@ -30,7 +31,7 @@ except (SQLAlchemyError, ValueError):
     engine = None
 else:
     from api.auth import AdminSession, _config, admin_idle_timeout, admin_totp_configuration, password_hash_scheme
-    from core.config_store import ConfigItem
+    from core.config_store import ConfigItem, _ENV_FILE
 
 
 def _bind_scope(host: str) -> str:
@@ -86,6 +87,36 @@ def _idle_status() -> str:
         return "invalid_configuration"
 
 
+def _first_admin_setting_after_bom(path: Path) -> tuple[str, str] | None:
+    """Recognize a first admin key without reading its value or changing config loading."""
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb", buffering=0) as env:
+            if env.read(len(BOM_UTF8)) != BOM_UTF8:
+                return None
+            prefix = bytearray()
+            for _ in range(128):
+                character = env.read(1)
+                if character == b"=":
+                    break
+                if character in (b"", b"\r", b"\n"):
+                    return None
+                prefix.extend(character)
+            else:
+                return None
+    except OSError:
+        return None
+
+    name = prefix.strip()
+    if name.lower().startswith(b"export "):
+        name = name[7:].strip()
+    for key, field in (("auth_password_hash", "password_hash"), ("auth_totp_secret", "totp")):
+        if name in (key.encode("ascii"), key.upper().encode("ascii")):
+            return key, field
+    return None
+
+
 def _required_columns_status(inspector: Inspector, table_names: set[str], model_table: Table) -> str:
     if model_table.name not in table_names:
         return "missing"
@@ -132,6 +163,14 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
                 results["totp"] = (
                     admin_totp_configuration(secret) if isinstance(secret, str) else "invalid_configuration"
                 )
+                if "not_configured" in (results["password_hash"], results["totp"]):
+                    first_setting = _first_admin_setting_after_bom(_ENV_FILE)
+                    if first_setting is not None:
+                        key, field = first_setting
+                        if results[field] == "not_configured":
+                            stored_key = db.exec(select(ConfigItem.key).where(ConfigItem.key == key)).first()
+                            if stored_key is None:
+                                results["admin_env_encoding"] = f"utf8_bom_first_{field}_ignored"
         else:
             results["password_hash"] = "unknown"
             results["totp"] = "unknown"
@@ -169,6 +208,8 @@ def main() -> None:
             print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("database") == "wal_sidecars_unavailable":
             print(str(UnavailableAdminSQLiteWALSidecarsError()))
+        if "admin_env_encoding" in results:
+            print("The first administrator .env setting is ignored. Save .env as UTF-8 without a BOM, then rerun this check.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
         if any(results.get(key) == "missing_columns" for key in ("session_table", "audit_table")):
