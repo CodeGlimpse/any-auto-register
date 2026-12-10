@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from sqlalchemy import delete, table
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlmodel import Session, create_engine
 
 from core.admin_security_events import record_admin_event
@@ -34,6 +34,15 @@ def revoke_all_local_sessions(database: Path) -> int:
         engine.dispose()
 
 
+def _is_sqlite_lock_contention(error: BaseException) -> bool:
+    original = error.orig if isinstance(error, DBAPIError) else error
+    if not isinstance(original, sqlite3.Error):
+        return False
+    code = getattr(original, "sqlite_errorcode", None)
+    # SQLite extended result codes keep their primary result code in the lower byte.
+    return type(code) is int and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True, help="Explicit path to the current application's SQLite database.")
@@ -48,7 +57,11 @@ def main() -> None:
         raise SystemExit("Canceled; no session changes were made.")
     try:
         deleted = revoke_all_local_sessions(args.database)
-    except (OSError, ValueError, RuntimeError, SQLAlchemyError):
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
+        if _is_sqlite_lock_contention(exc):
+            raise SystemExit(
+                "The SQLite database is busy. Wait for other database activity to finish, then retry session revocation."
+            ) from None
         raise SystemExit("Unable to confirm revocation. Verify the existing writable SQLite database and the admin/audit schema.") from None
     print(f"Revoked {deleted} existing administrator session or pending login record(s).")
 

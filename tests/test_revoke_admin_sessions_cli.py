@@ -9,9 +9,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.dialects import sqlite
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from scripts.revoke_admin_sessions import _ADMIN_SESSIONS_TABLE, revoke_all_local_sessions
+from scripts.revoke_admin_sessions import (
+    _ADMIN_SESSIONS_TABLE,
+    _is_sqlite_lock_contention,
+    revoke_all_local_sessions,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,3 +83,82 @@ def test_missing_audit_table_rolls_back_only_disposable_fixture(tmp_path):
     with sqlite3.connect(filename) as db:
         assert db.execute("SELECT id FROM admin_sessions ORDER BY id").fetchall() == [(1,), (2,)]
         assert db.execute("SELECT value FROM untouched_fixture").fetchall() == [("synthetic",)]
+
+
+def _confirmed_offline_cli(database):
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}
+    env.update(DATABASE_URL="synthetic-invalid-local-ambient", PYTHONDONTWRITEBYTECODE="1")
+    guard = """
+import builtins
+import runpy
+import sys
+
+def no_network(event, args):
+    if event.startswith("socket."):
+        raise AssertionError("Local administrator recovery must not access the network.")
+
+builtins.input = lambda prompt: "REVOKE ALL ADMIN SESSIONS"
+sys.stdin.isatty = lambda: True
+sys.argv = ["revoke_admin_sessions", "--database", sys.argv[1]]
+sys.addaudithook(no_network)
+runpy.run_module("scripts.revoke_admin_sessions", run_name="__main__")
+"""
+    return subprocess.run(
+        [sys.executable, "-c", guard, str(database)],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=15,
+    )
+
+
+def test_busy_local_database_reports_retry_advice_and_preserves_state(tmp_path):
+    filename = tmp_path / "synthetic-private-busy #1.sqlite"
+    _disposable_db(filename, audit=True)
+
+    with sqlite3.connect(filename) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        busy = _confirmed_offline_cli(filename)
+        assert busy.returncode == 1
+        assert busy.stdout == ""
+        assert busy.stderr.strip() == (
+            "The SQLite database is busy. Wait for other database activity to finish, then retry session revocation."
+        )
+        assert writer.execute("SELECT COUNT(*) FROM admin_sessions").fetchone() == (2,)
+        assert writer.execute("SELECT COUNT(*) FROM admin_security_events").fetchone() == (0,)
+        writer.rollback()
+
+    recovered = _confirmed_offline_cli(filename)
+    assert recovered.returncode == 0
+    assert not recovered.stderr
+    assert "Revoked 2" in recovered.stdout
+    with sqlite3.connect(filename) as db:
+        assert db.execute("SELECT COUNT(*) FROM admin_sessions").fetchone() == (0,)
+        assert db.execute("SELECT kind FROM admin_security_events").fetchall() == [("all_sessions_revoked_local",)]
+
+
+def test_non_busy_database_error_remains_generic_and_redacted(tmp_path):
+    filename = tmp_path / "synthetic-private-schema.sqlite"
+    _disposable_db(filename, audit=False)
+    refused = _confirmed_offline_cli(filename)
+
+    assert refused.returncode == 1
+    assert refused.stdout == ""
+    assert refused.stderr.strip() == (
+        "Unable to confirm revocation. Verify the existing writable SQLite database and the admin/audit schema."
+    )
+    with sqlite3.connect(filename) as db:
+        assert db.execute("SELECT COUNT(*) FROM admin_sessions").fetchone() == (2,)
+
+@pytest.mark.parametrize(("sqlite_code", "recognized"), [
+    (sqlite3.SQLITE_BUSY, True),
+    (sqlite3.SQLITE_LOCKED, True),
+    (sqlite3.SQLITE_BUSY_SNAPSHOT, True),
+    (sqlite3.SQLITE_LOCKED_SHAREDCACHE, True),
+    (sqlite3.SQLITE_READONLY, False),
+    (None, False),
+])
+def test_lock_classification_only_accepts_sqlite_result_codes(sqlite_code, recognized):
+    error = sqlite3.OperationalError("synthetic database is locked")
+    if sqlite_code is not None:
+        error.sqlite_errorcode = sqlite_code
+    wrapped = OperationalError("synthetic fixture query", {}, error)
+    assert _is_sqlite_lock_contention(wrapped) is recognized
+    assert not _is_sqlite_lock_contention(OSError("synthetic database is locked"))
