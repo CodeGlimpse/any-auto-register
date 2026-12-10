@@ -201,6 +201,8 @@ runpy.run_module('scripts.init_admin', run_name='__main__')
     "sqlite:///:memory:",
     "sqlite:///file:synthetic-memory-db?mode=memory&cache=shared&uri=true",
     "sqlite:///file::memory:?cache=shared&uri=true",
+    "sqlite:///file::memory:?cache=shared&uri=T",
+    "sqlite:///file:synthetic-memory-db?mode=memory&uri=y",
 ])
 def test_initializer_refuses_in_memory_sqlite_before_prompt(tmp_path, url):
     import os
@@ -236,6 +238,55 @@ runpy.run_module("scripts.init_admin", run_name="__main__")
     assert result.stdout == ""
     assert result.stderr.strip() == "Administrator initialization requires a persistent SQLite database, not an in-memory one."
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("filename", [
+    "file:fixture.sqlite?mode=rwc&uri=Y",
+    "file:fixture.sqlite?mode=rwc&uri=true",
+    "fixture.sqlite?uri=FALSE",
+])
+def test_initializer_persists_only_the_configured_sqlite_file(tmp_path, filename):
+    import os
+    import sqlite3
+    import subprocess
+
+    # Only the console input is replaced. The actual CLI must initialize the
+    # configured SQLite file and be able to read it after process exit.
+    guard = """
+import getpass
+import runpy
+import sys
+
+def deny_network(event, args):
+    if event.startswith("socket."):
+        raise AssertionError("Local initialization must not open a socket.")
+
+getpass.getpass = lambda *args, **kwargs: "synthetic-admin-persistence-only"
+sys.stdin.isatty = lambda: True
+sys.addaudithook(deny_network)
+runpy.run_module("scripts.init_admin", run_name="__main__")
+"""
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        "DATABASE_URL": "sqlite:///" + filename,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for name in ("PATH", "SystemRoot"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    result = subprocess.run(
+        [sys.executable, "-c", guard], cwd=tmp_path, env=env,
+        text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "Management password initialized."
+    db_file = tmp_path / "fixture.sqlite"
+    assert sorted(tmp_path.iterdir()) == [db_file]
+    with sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT count(*) FROM configs WHERE key='auth_password_hash' AND value LIKE 'pbkdf2_sha256$%'").fetchone() == (1,)
+        assert db.execute("SELECT kind FROM admin_security_events").fetchall() == [("admin_initialized",)]
 
 
 @pytest.mark.parametrize("url", [

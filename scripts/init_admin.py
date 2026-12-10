@@ -18,8 +18,11 @@ def _is_in_memory_sqlite(engine: Engine) -> bool:
     database = engine.url.database
     if not database or database == ":memory:":
         return True
+    # Match the same SQLite driver option coercion used by SQLAlchemy.
+    from sqlalchemy.util import asbool
+
     query = engine.url.query
-    uri_enabled = str(query.get("uri", "")).lower() in {"true", "1", "yes", "on"}
+    uri_enabled = asbool(query.get("uri", False))
     return uri_enabled and database.startswith("file:") and (
         unquote(database) == "file::memory:" or query.get("mode") == "memory"
     )

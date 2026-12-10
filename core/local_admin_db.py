@@ -104,7 +104,7 @@ def ensure_private_sqlite_file(engine: Engine) -> None:
     name = engine.url.database
     if (
         os.name != "posix" or engine.dialect.name != "sqlite" or not name
-        or name == ":memory:" or str(engine.url.query.get("uri", "")).lower() in {"true", "1", "yes", "on"}
+        or name == ":memory:" or asbool(engine.url.query.get("uri", False))
     ):
         return
     try:
