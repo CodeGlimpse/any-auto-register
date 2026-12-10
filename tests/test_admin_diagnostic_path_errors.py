@@ -215,7 +215,7 @@ runpy.run_module(sys.argv[0], run_name='__main__')
     assert set(tmp_path.iterdir()) == set(before)
 
 
-def _run_wal_operator_check(path, module, args):
+def _run_local_operator_check(path, module, args):
     env = {
         "DATABASE_URL": f"sqlite:///{path.as_posix()}",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -258,7 +258,7 @@ def test_closed_wal_diagnostics_do_not_create_missing_files(tmp_path, module, ar
     assert set(tmp_path.iterdir()) == {path}
     content = path.read_bytes()
 
-    result = _run_wal_operator_check(path, module, args)
+    result = _run_local_operator_check(path, module, args)
 
     assert set(tmp_path.iterdir()) == {path}
     assert path.read_bytes() == content
@@ -291,8 +291,8 @@ def test_active_wal_audit_reads_uncheckpointed_event_with_existing_sidecars(tmp_
         assert path.is_file() and wal.is_file() and shm.is_file()
         before = {file: file.read_bytes() for file in (path, wal)}
 
-        audit = _run_wal_operator_check(path, "scripts.admin_security_events", [])
-        check = _run_wal_operator_check(path, "scripts.admin_security_check", ["--json"])
+        audit = _run_local_operator_check(path, "scripts.admin_security_events", [])
+        check = _run_local_operator_check(path, "scripts.admin_security_check", ["--json"])
 
         assert audit.returncode == 0 and not audit.stderr
         assert audit.stdout.strip() == "2026-01-01T00:00:00.000+00:00\tadmin_initialized"
@@ -302,3 +302,82 @@ def test_active_wal_audit_reads_uncheckpointed_event_with_existing_sidecars(tmp_
         assert report["database"] == "read_only" and report["audit_table"] == "present"
         assert set(tmp_path.iterdir()) == {path, wal, shm}
         assert {file: file.read_bytes() for file in before} == before
+
+
+def test_interrupted_rollback_storage_reports_read_only_recovery_required(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "synthetic-private-rollback.sqlite"
+    journal = path.with_name(path.name + "-journal")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        _add_wal_fixture_event(db)
+        db.execute("CREATE TABLE storage_fixture (id INTEGER PRIMARY KEY, value BLOB)")
+        db.executemany("INSERT INTO storage_fixture (value) VALUES (?)", [(b"a" * 3000,)] * 32)
+        db.commit()
+    path.chmod(0o600)
+    initial = path.read_bytes()
+    # In a fresh process, interrupt an ordinary synthetic write after SQLite
+    # has spilled its cache. Neither diagnostic may perform the required rollback.
+    interrupted = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_size=5")
+db.execute("PRAGMA synchronous=FULL")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE storage_fixture SET value=?", (b"b" * 3000,))
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", interrupted, str(path)], timeout=10, check=True)
+    assert journal.is_file() and path.read_bytes() != initial
+    before = {file: file.read_bytes() for file in (path, journal)}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as readonly:
+        with pytest.raises(sqlite3.OperationalError) as refused:
+            readonly.execute("SELECT name FROM sqlite_master").fetchall()
+    assert refused.value.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK
+
+    filesystem = _run_local_operator_check(path, "scripts.admin_security_check", ["--json", "--filesystem-only"])
+    assert filesystem.returncode == (0 if os.name == "posix" else 1) and not filesystem.stderr
+    assert "database" not in json.loads(filesystem.stdout)
+    machine = _run_local_operator_check(path, "scripts.admin_security_check", ["--json"])
+    assert machine.returncode == 2 and not machine.stderr
+    report = json.loads(machine.stdout)
+    assert report["database"] == "sqlite_rollback_required"
+    assert "session_table" not in report and "audit_table" not in report
+    human = _run_local_operator_check(path, "scripts.admin_security_check", [])
+    audit = _run_local_operator_check(path, "scripts.admin_security_events", [])
+    assert human.returncode == 2 and not human.stderr
+    assert audit.returncode == 1 and not audit.stdout
+    for output in (human.stdout, audit.stderr):
+        assert "SQLite requires rollback recovery" in output
+        assert "Keep the database and its journal together" in output
+        assert all(item not in output for item in (str(path), path.name, "Traceback", "admin_initialized"))
+    assert set(tmp_path.iterdir()) == {path, journal}
+    assert {file: file.read_bytes() for file in before} == before
+
+    # Only this explicitly writable synthetic connection performs the recovery.
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("SELECT count(*) FROM storage_fixture WHERE value = ?", (b"a" * 3000,)).fetchone() == (32,)
+    assert not journal.exists() and path.read_bytes() == initial
+    recovered = _run_local_operator_check(path, "scripts.admin_security_events", [])
+    assert recovered.returncode == 0 and not recovered.stderr
+    assert recovered.stdout.strip() == "2026-01-01T00:00:00.000+00:00\tadmin_initialized"
+
+
+def test_admin_readonly_recovery_requires_exact_driver_result_not_error_text(monkeypatch):
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    error = sqlite3.OperationalError("synthetic recovery error")
+    wrapped = OperationalError("synthetic database reflection", {}, error)
+    assert not local_admin_db.admin_readonly_needs_rollback(wrapped)
+    for unrelated in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_READONLY_RECOVERY, sqlite3.SQLITE_BUSY):
+        error.sqlite_errorcode = unrelated
+        assert not local_admin_db.admin_readonly_needs_rollback(wrapped)
+    error.sqlite_errorcode = sqlite3.SQLITE_READONLY_ROLLBACK
+    assert local_admin_db.admin_readonly_needs_rollback(wrapped)
+    assert not local_admin_db.admin_readonly_needs_rollback(OSError("synthetic recovery error"))
+    monkeypatch.delattr(sqlite3, "SQLITE_READONLY_ROLLBACK")
+    assert not local_admin_db.admin_readonly_needs_rollback(wrapped)

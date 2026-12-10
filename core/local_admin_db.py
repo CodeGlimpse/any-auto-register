@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.util import asbool
 from sqlmodel import create_engine
 
@@ -22,6 +23,20 @@ class UnavailableAdminSQLiteWALSidecarsError(LocalAdminDatabaseError):
 
     def __init__(self) -> None:
         super().__init__("SQLite WAL companion files are missing or unavailable; database contents were not checked.")
+
+
+SQLITE_ROLLBACK_REQUIRED_MESSAGE = (
+    "SQLite requires rollback recovery before the read-only check can continue. "
+    "Keep the database and its journal together, and rerun after your normal SQLite recovery process."
+)
+
+
+def admin_readonly_needs_rollback(error: BaseException) -> bool:
+    original = error.orig if isinstance(error, DBAPIError) else error
+    if not isinstance(original, sqlite3.Error):
+        return False
+    code = getattr(original, "sqlite_errorcode", None)
+    return type(code) is int and code == getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", None)
 
 
 def _connect_admin_readonly(database: Path) -> sqlite3.Connection:

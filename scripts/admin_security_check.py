@@ -14,9 +14,11 @@ from sqlmodel import Session, select
 
 from core.admin_security_events import AdminSecurityEvent
 from core.local_admin_db import (
+    SQLITE_ROLLBACK_REQUIRED_MESSAGE,
     LocalAdminDatabaseError,
     UnavailableAdminSQLiteWALSidecarsError,
     UnsupportedAdminSQLiteURIError,
+    admin_readonly_needs_rollback,
     configured_backend_is_sync_sqlite,
     load_configured_admin_engine,
     open_admin_db_readonly,
@@ -176,8 +178,9 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
             results["totp"] = "unknown"
     except UnavailableAdminSQLiteWALSidecarsError:
         return {**results, "database": "wal_sidecars_unavailable"}, 2
-    except (SQLAlchemyError, OSError, ValueError):
-        return {**results, "database": "unreadable"}, 2
+    except (SQLAlchemyError, OSError, ValueError) as exc:
+        status = "sqlite_rollback_required" if admin_readonly_needs_rollback(exc) else "unreadable"
+        return {**results, "database": status}, 2
     finally:
         readonly.dispose()
 
@@ -208,6 +211,8 @@ def main() -> None:
             print("Use a plain SQLite file path for local read-only diagnostics.")
         if results.get("database") == "wal_sidecars_unavailable":
             print(str(UnavailableAdminSQLiteWALSidecarsError()))
+        if results.get("database") == "sqlite_rollback_required":
+            print(SQLITE_ROLLBACK_REQUIRED_MESSAGE)
         if "admin_env_encoding" in results:
             print("The first administrator .env setting is ignored. Save .env as UTF-8 without a BOM, then rerun this check.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
