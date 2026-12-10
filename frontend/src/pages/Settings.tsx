@@ -1516,7 +1516,11 @@ function SecurityPanel() {
   const { message: msg } = App.useApp()
   const [status, setStatus] = useState<{ has_password: boolean; has_totp: boolean } | null>(null)
   const [statusLoadFailed, setStatusLoadFailed] = useState(false)
+  const [statusRetryPending, setStatusRetryPending] = useState(false)
   const statusRequest = useRef(0)
+  const statusRetryBusy = useRef(false)
+  const statusRetryControl = useRef<HTMLSpanElement>(null)
+  const statusSummaryRef = useRef<HTMLSpanElement>(null)
   const [loading, setLoading] = useState(false)
   const [revokingSessions, setRevokingSessions] = useState(false)
   const [sessionForm] = Form.useForm<{ current_password: string }>()
@@ -1529,10 +1533,16 @@ function SecurityPanel() {
   const [totpSecret, setTotpSecret] = useState('')
   const [totpUri, setTotpUri] = useState('')
 
-  const loadStatus = async () => {
+  const loadStatus = async (retry = false) => {
+    if (retry && statusRetryBusy.current) return
     const request = ++statusRequest.current
     setStatus(null)
-    setStatusLoadFailed(false)
+    if (retry) {
+      statusRetryBusy.current = true
+      setStatusRetryPending(true)
+    } else {
+      setStatusLoadFailed(false)
+    }
     try {
       const s = await apiFetch('/auth/status')
       // The unconfigured response may omit the authenticated-only factor flag.
@@ -1540,16 +1550,29 @@ function SecurityPanel() {
         throw new Error('Invalid administrator status')
       }
       if (request === statusRequest.current) {
+        // Move focus before unmounting Retry, but only if the operator is still there.
+        if (retry && statusRetryControl.current?.contains(document.activeElement)) {
+          statusSummaryRef.current?.focus()
+        }
         setStatus({ has_password: s.has_password, has_totp: s.has_totp === true })
+        setStatusLoadFailed(false)
       }
     } catch {
       if (request === statusRequest.current) setStatusLoadFailed(true)
+    } finally {
+      if (retry && request === statusRequest.current) {
+        statusRetryBusy.current = false
+        setStatusRetryPending(false)
+      }
     }
   }
 
   useEffect(() => {
     void loadStatus()
-    return () => { statusRequest.current += 1 }
+    return () => {
+      statusRequest.current += 1
+      statusRetryBusy.current = false
+    }
   }, [])
 
   const returnToLogin = () => {
@@ -1649,15 +1672,17 @@ function SecurityPanel() {
       <Card
         title="访问密码保护"
         extra={
-          status === null
-            ? (
-              <Tag role="status" color={statusLoadFailed ? 'orange' : 'default'}>
-                {statusLoadFailed ? '无法读取状态' : '正在读取状态'}
-              </Tag>
-            )
-            : status.has_password
-              ? <Tag color="green"><CheckCircleOutlined /> 已启用</Tag>
-              : <Tag color="default"><CloseCircleOutlined /> 未启用</Tag>
+          <span ref={statusSummaryRef} role="status" tabIndex={-1}>
+            {status === null
+              ? (
+                <Tag color={statusLoadFailed && !statusRetryPending ? 'orange' : 'default'}>
+                  {statusLoadFailed && !statusRetryPending ? '无法读取状态' : '正在读取状态'}
+                </Tag>
+              )
+              : status.has_password
+                ? <Tag color="green"><CheckCircleOutlined /> 已启用</Tag>
+                : <Tag color="default"><CloseCircleOutlined /> 未启用</Tag>}
+          </span>
         }
       >
         <Typography.Text type="secondary">
@@ -1668,8 +1693,14 @@ function SecurityPanel() {
             style={{ marginTop: 12 }}
             type="warning"
             showIcon
-            message="暂时无法读取管理员密码保护状态。"
-            action={<Button size="small" onClick={() => void loadStatus()}>重试</Button>}
+            message="上次未能读取管理员密码保护状态。"
+            action={
+              <span ref={statusRetryControl}>
+                <Button size="small" loading={statusRetryPending} aria-disabled={statusRetryPending} onClick={() => void loadStatus(true)}>
+                  重试
+                </Button>
+              </span>
+            }
           />
         )}
       </Card>
