@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
+import { readAdminPasswordResult, readAdminVerificationToken } from '@/lib/adminAuthResponse'
 import { readAdminBootstrapStatus } from '@/lib/adminBootstrapStatus'
 import { setToken } from '@/lib/utils'
 import { darkTheme } from '@/theme'
@@ -40,13 +41,12 @@ function LoginContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: values.password }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || '登录失败')
-      if (data.requires_2fa) {
-        setTempToken(data.temp_token)
+      const result = await readAdminPasswordResult(res)
+      if (result.step === '2fa') {
+        setTempToken(result.token)
         setStep('2fa')
       } else {
-        setToken(data.access_token)
+        setToken(result.token)
         window.location.href = '/'
       }
     } catch (e: any) {
@@ -64,9 +64,7 @@ function LoginContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ temp_token: tempToken, code: values.code }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || '验证失败')
-      setToken(data.access_token)
+      setToken(await readAdminVerificationToken(res))
       window.location.href = '/'
     } catch (e: any) {
       message.error(e.message)
