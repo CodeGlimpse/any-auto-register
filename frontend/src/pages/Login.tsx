@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
+import { readAdminBootstrapStatus } from '@/lib/adminBootstrapStatus'
 import { setToken } from '@/lib/utils'
 import { darkTheme } from '@/theme'
 
@@ -8,16 +9,30 @@ type Step = 'password' | '2fa'
 
 function LoginContent() {
   const { message } = App.useApp()
-  const [setupRequired, setSetupRequired] = useState(false)
+  const [bootstrap, setBootstrap] = useState<'checking' | 'unavailable' | 'setup' | 'ready'>('checking')
+  const [statusAttempt, setStatusAttempt] = useState(0)
   useEffect(() => {
-    fetch('/api/auth/status').then(r => r.json())
-      .then(s => setSetupRequired(s.has_password === false)).catch(() => {})
-  }, [])
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => {
+      controller.abort()
+      setBootstrap('unavailable')
+    }, 6000)
+    void fetch('/api/auth/status', { signal: controller.signal, cache: 'no-store' })
+      .then(readAdminBootstrapStatus)
+      .then(status => { if (!controller.signal.aborted) setBootstrap(status) })
+      .catch(() => { if (!controller.signal.aborted) setBootstrap('unavailable') })
+      .finally(() => window.clearTimeout(timeout))
+    return () => {
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [statusAttempt])
   const [step, setStep] = useState<Step>('password')
   const [tempToken, setTempToken] = useState('')
   const [loading, setLoading] = useState(false)
 
   const handleLogin = async (values: { password: string }) => {
+    if (bootstrap !== 'ready') return
     setLoading(true)
     try {
       const res = await fetch('/api/auth/login', {
@@ -131,12 +146,22 @@ function LoginContent() {
             <UserOutlined style={{ fontSize: 28, color: '#6366f1', marginBottom: 8, display: 'block' }} />
             <div style={{ fontSize: 18, fontWeight: 700 }}>Account Manager</div>
             <Typography.Text type="secondary" style={{ fontSize: 13, fontWeight: 400 }}>
-              请输入密码登录
+              {bootstrap === 'ready' ? '请输入密码登录' : '管理员登录'}
             </Typography.Text>
           </div>
         }
       >
-        {setupRequired ? (
+        {bootstrap === 'checking' ? (
+          <Typography.Paragraph role="status">正在检查管理员初始化状态…</Typography.Paragraph>
+        ) : bootstrap === 'unavailable' ? (
+          <>
+            <Typography.Paragraph role="alert">暂时无法确认管理员初始化状态。</Typography.Paragraph>
+            <Button onClick={() => {
+              setBootstrap('checking')
+              setStatusAttempt(attempt => attempt + 1)
+            }}>重试状态检查</Button>
+          </>
+        ) : bootstrap === 'setup' ? (
           <Typography.Paragraph>
             请在服务主机的项目目录运行
             <Typography.Text code>python -m scripts.init_admin</Typography.Text>
