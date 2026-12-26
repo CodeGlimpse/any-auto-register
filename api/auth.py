@@ -8,6 +8,7 @@ import re
 from contextlib import contextmanager
 import secrets
 import struct
+from threading import BoundedSemaphore
 import time
 from typing import Optional
 
@@ -25,6 +26,26 @@ from core.config_store import ConfigItem, _get_env_fallback_value
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 _bearer = HTTPBearer(auto_error=False)
+
+# The local admin UI normally has one active sign-in. Bound expensive password
+# derivations (including legacy migration) without queuing busy worker threads.
+# This is a per-process concurrency bound, not a persistent account lockout or
+# a per-minute attempt limit; separate server processes have separate slots.
+_login_slots = BoundedSemaphore(2)
+
+
+@contextmanager
+def _login_slot():
+    if not _login_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="管理员登录正在处理，请稍后重试",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        yield
+    finally:
+        _login_slots.release()
 
 
 # Store only token digests; legacy JWTs have no matching session and are rejected.
@@ -245,22 +266,22 @@ def auth_status():
 
 @router.post("/login")
 def login(body: LoginRequest):
-    with Session(engine) as db:
-        stored = _config(db, "auth_password_hash")
-        if not stored:
-            raise HTTPException(status_code=403, detail="请先在运行主机上初始化管理员")
-        if not _check_password(body.password, stored):
-            raise HTTPException(status_code=401, detail="密码错误")
-    upgraded = _hash_pw(body.password) if "$" not in stored else ""
-    with _write_auth() as db:
-        if _config(db, "auth_password_hash") != stored:
-            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
-        if _config(db, "auth_totp_secret"):
-            return {"requires_2fa": True, "temp_token": _issue(db, "totp", upgraded)}
-        if upgraded:
-            _set_config(db, "auth_password_hash", upgraded)
-        return {"requires_2fa": False, "access_token": _issue(db), "token_type": "bearer"}
-
+    with _login_slot():
+        with Session(engine) as db:
+            stored = _config(db, "auth_password_hash")
+            if not stored:
+                raise HTTPException(status_code=403, detail="请先在运行主机上初始化管理员")
+            if not _check_password(body.password, stored):
+                raise HTTPException(status_code=401, detail="密码错误")
+        upgraded = _hash_pw(body.password) if "$" not in stored else ""
+        with _write_auth() as db:
+            if _config(db, "auth_password_hash") != stored:
+                raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+            if _config(db, "auth_totp_secret"):
+                return {"requires_2fa": True, "temp_token": _issue(db, "totp", upgraded)}
+            if upgraded:
+                _set_config(db, "auth_password_hash", upgraded)
+            return {"requires_2fa": False, "access_token": _issue(db), "token_type": "bearer"}
 
 @router.post("/verify-totp")
 def verify_totp_route(body: TotpVerifyRequest):
