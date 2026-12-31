@@ -18,6 +18,7 @@ const compiled = ts.transpileModule(actions.map(node => node.getText(file)).join
 { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const scope = new Function('totpFocusSource', 'totpSetupInstructions', 'totpSetupButton', 'document', 'totpSetupState',
   'setLoading', 'apiFetch', 'setTotpSecret', 'setTotpUri', 'setTotpSetupState', 'msg', 'loading', 'codeForm',
+  'requireFactorSession', 'getToken', 'invalidateFactorContext', 'totpSetupSession',
   compiled + '\nreturn {handleSetupTotp, handleCancelTotp, applyFocus}')
 
 function fixture(from, {busy = false, focused = true} = {}) {
@@ -26,11 +27,13 @@ function fixture(from, {busy = false, focused = true} = {}) {
   const instructions = { focus() { document.activeElement = this } }
   const opener = { focus() { document.activeElement = this } }
   const focusSource = { current: null }
+  const setupSession = { current: from === 'setup' ? 'inert-session' : null }
   const state = { mode: from, secret: '', uri: '', loading: busy, resets: 0, errors: [], requests: [] }
   const deps = mode => scope(focusSource, {current: instructions}, {current: opener}, document, mode,
     value => { state.loading=value }, path => new Promise((resolve, reject) => { state.requests.push({path,resolve,reject}) }),
     value => { state.secret=value }, value => { state.uri=value }, value => { state.mode=value },
-    { error(value) { state.errors.push(value) } }, busy, { resetFields() { state.resets += 1 } })
+    { error(value) { state.errors.push(value) } }, busy, { resetFields() { state.resets += 1 } },
+    () => 'inert-session', () => 'inert-session', () => assert.fail('unexpected stale session'), setupSession)
   const done = () => { source.isConnected=false; if (document.activeElement===source) document.activeElement=body; deps(state.mode).applyFocus() }
   return { state, document, source, other, body, instructions, opener, focusSource, ...deps(from), done }
 }

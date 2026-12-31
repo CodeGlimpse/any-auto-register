@@ -1519,6 +1519,7 @@ function SecurityPanel() {
   const [statusLoadFailed, setStatusLoadFailed] = useState(false)
   const [statusRetryPending, setStatusRetryPending] = useState(false)
   const statusRequest = useRef(0)
+  const statusSession = useRef<string | null>(null)
   const statusRetryBusy = useRef(false)
   const statusRetryControl = useRef<HTMLSpanElement>(null)
   const statusSummaryRef = useRef<HTMLSpanElement>(null)
@@ -1542,6 +1543,7 @@ function SecurityPanel() {
   const [codeForm] = Form.useForm()
   const [disableTotpForm] = Form.useForm()
 
+  const totpSetupSession = useRef<string | null>(null)
   const [totpSetupState, setTotpSetupState] = useState<TotpSetupState>('idle')
   const [totpSecret, setTotpSecret] = useState('')
   const [totpUri, setTotpUri] = useState('')
@@ -1561,6 +1563,8 @@ function SecurityPanel() {
   const loadStatus = async (retry = false) => {
     if (retry && statusRetryBusy.current) return
     const request = ++statusRequest.current
+    const submittedToken = getToken()
+    statusSession.current = null
     setStatus(null)
     if (retry) {
       statusRetryBusy.current = true
@@ -1569,12 +1573,14 @@ function SecurityPanel() {
       setStatusLoadFailed(false)
     }
     try {
-      const s = await apiFetch('/auth/status')
+      const s = await apiFetch('/auth/status', undefined, submittedToken)
       // The unconfigured response may omit the authenticated-only factor flag.
       if (typeof s?.has_password !== 'boolean' || (s.has_password && typeof s.has_totp !== 'boolean')) {
         throw new Error('Invalid administrator status')
       }
       if (request === statusRequest.current) {
+        if (getToken() !== submittedToken) throw new Error('管理员会话已更新')
+        statusSession.current = submittedToken
         // Move focus before unmounting Retry, but only if the operator is still there.
         if (retry && statusRetryControl.current?.contains(document.activeElement)) {
           statusSummaryRef.current?.focus()
@@ -1652,17 +1658,53 @@ function SecurityPanel() {
     }
   }
 
+  // A confirmed factor change invalidates the session that authenticated it.
+  // An old receipt or setup preview must not erase or be applied to a newer login.
+  const invalidateFactorContext = () => {
+    statusSession.current = null
+    totpSetupSession.current = null
+    statusRequest.current += 1
+    statusRetryBusy.current = false
+    setStatusRetryPending(false)
+    setStatus(null)
+    setStatusLoadFailed(true)
+    setTotpSecret('')
+    setTotpUri('')
+    totpFocusSource.current = null
+    setTotpSetupState('idle')
+    msg.warning('管理员会话已更新，请重试读取保护状态。')
+  }
+
+  const requireFactorSession = () => {
+    const token = getToken()
+    if (!token || statusSession.current !== token) {
+      invalidateFactorContext()
+      return null
+    }
+    return token
+  }
+
+  const completeFactorChange = (submittedToken: string) => {
+    if (getToken() === submittedToken) returnToLogin()
+    else invalidateFactorContext()
+  }
+
   const handleSetupTotp = async (event: MouseEvent<HTMLElement>) => {
     const opener = event.currentTarget
+    const submittedToken = requireFactorSession()
+    if (!submittedToken) return
     setLoading(true)
     try {
-      const d = await apiFetch('/auth/2fa/setup')
+      const d = await apiFetch('/auth/2fa/setup', undefined, submittedToken)
+      if (getToken() !== submittedToken) { invalidateFactorContext(); return }
+      totpSetupSession.current = submittedToken
       setTotpSecret(d.secret)
       setTotpUri(d.uri)
       totpFocusSource.current = document.activeElement === opener ? opener : null
       setTotpSetupState('setup')
     } catch (e: any) {
-      msg.error(e.message)
+      if (getToken() !== submittedToken) invalidateFactorContext()
+      else msg.error(e.message)
     } finally {
       setLoading(false)
     }
@@ -1673,22 +1715,30 @@ function SecurityPanel() {
     const cancel = event.currentTarget
     totpFocusSource.current = document.activeElement === cancel ? cancel : null
     codeForm.resetFields()
+    totpSetupSession.current = null
     setTotpSecret('')
     setTotpUri('')
     setTotpSetupState('idle')
   }
 
   const handleEnableTotp = async (values: { code: string; current_password: string }) => {
+    const submittedToken = requireFactorSession()
+    if (!submittedToken || totpSetupSession.current !== submittedToken) {
+      if (submittedToken) invalidateFactorContext()
+      codeForm.resetFields()
+      return
+    }
     setLoading(true)
     try {
       const result = await apiFetch('/auth/2fa/enable', {
         method: 'POST',
         body: JSON.stringify({ secret: totpSecret, code: values.code, current_password: values.current_password }),
-      })
+      }, submittedToken)
       if (result?.ok !== true) throw new Error('未能确认双因素认证已启用，请刷新后核对状态')
-      returnToLogin()
+      completeFactorChange(submittedToken)
     } catch (e: any) {
-      msg.error(e.message)
+      if (getToken() !== submittedToken) invalidateFactorContext()
+      else msg.error(e.message)
     } finally {
       codeForm.resetFields()
       setLoading(false)
@@ -1696,16 +1746,22 @@ function SecurityPanel() {
   }
 
   const handleDisableTotp = async (values: { code: string; current_password: string }) => {
+    const submittedToken = requireFactorSession()
+    if (!submittedToken) {
+      disableTotpForm.resetFields()
+      return
+    }
     setLoading(true)
     try {
       const result = await apiFetch('/auth/2fa/disable', {
         method: 'POST',
         body: JSON.stringify({ code: values.code, current_password: values.current_password }),
-      })
+      }, submittedToken)
       if (result?.ok !== true) throw new Error('未能确认双因素认证已关闭，请刷新后核对状态')
-      returnToLogin()
+      completeFactorChange(submittedToken)
     } catch (e: any) {
-      msg.error(e.message)
+      if (getToken() !== submittedToken) invalidateFactorContext()
+      else msg.error(e.message)
     } finally {
       disableTotpForm.resetFields()
       setLoading(false)

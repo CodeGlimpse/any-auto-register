@@ -13,8 +13,13 @@ export function clearToken(): void {
   localStorage.removeItem('auth_token')
 }
 
-export async function apiFetch(path: string, opts?: RequestInit) {
+export async function apiFetch(path: string, opts?: RequestInit, expectedToken?: string) {
   const token = getToken()
+  // Strict callers bind an action to the session whose status/form they read.
+  // Never silently substitute a replacement token before issuing the request.
+  if (expectedToken !== undefined && token !== expectedToken) {
+    throw new Error('登录状态已更新，请重试此操作')
+  }
   const baseHeaders: Record<string, string> = { 'Content-Type': 'application/json' }
   if (token) baseHeaders['Authorization'] = `Bearer ${token}`
   const res = await fetch(API + path, {

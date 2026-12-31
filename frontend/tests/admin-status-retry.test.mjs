@@ -12,19 +12,21 @@ const action = panel.body.statements.find(node => ts.isVariableStatement(node) &
 assert(action)
 const compiled = ts.transpileModule(action.getText(file), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const makeLoad = new Function('statusRequest', 'statusRetryBusy', 'statusRetryControl', 'statusSummaryRef',
-  'apiFetch', 'setStatus', 'setStatusLoadFailed', 'setStatusRetryPending', 'document', compiled + '\nreturn loadStatus')
+  'apiFetch', 'setStatus', 'setStatusLoadFailed', 'setStatusRetryPending', 'document', 'getToken', 'statusSession', compiled + '\nreturn loadStatus')
 
 function setup() {
   const retry = {}, other = {}, summary = {}
   const document = { activeElement: retry }
   const statusRequest = { current: 0 }
+  const statusSession = { current: null }
+  let token = 'inert-original'
   const state = { pending: false, failed: true, status: null }
   const requests = []
   const load = makeLoad(statusRequest, { current: false }, { current: { contains: target => target === retry } },
     { current: { focus() { document.activeElement = summary } } },
     path => new Promise((resolve, reject) => { requests.push({ path, resolve, reject }) }),
-    value => { state.status = value }, value => { state.failed = value }, value => { state.pending = value }, document)
-  return { load, state, requests, document, retry, other, summary, statusRequest }
+    value => { state.status = value }, value => { state.failed = value }, value => { state.pending = value }, document, () => token, statusSession)
+  return { load, state, requests, document, retry, other, summary, statusRequest, statusSession, replaceToken(value) { token = value } }
 }
 
 test('an in-flight retry retains its action, and a failure allows retry without changing focus', async () => {
@@ -70,4 +72,20 @@ test('initial status loading and an invalidated reply never move focus', async (
   await invalidated
   assert.equal(state.status, null)
   assert.equal(document.activeElement, retry)
+})
+
+test('a late administrator status never binds its factor controls to a new session', async () => {
+  const f = setup()
+  const pending = f.load()
+  f.replaceToken('inert-replacement')
+  f.requests[0].resolve({ has_password: true, has_totp: false })
+  await pending
+  assert.equal(f.state.status, null)
+  assert.equal(f.state.failed, true)
+  assert.equal(f.statusSession.current, null)
+  const retry = f.load(true)
+  f.requests[1].resolve({ has_password: true, has_totp: true })
+  await retry
+  assert.equal(f.statusSession.current, 'inert-replacement')
+  assert.deepEqual(f.state.status, { has_password: true, has_totp: true })
 })
