@@ -9,7 +9,7 @@ const source = await readFile(new URL('../src/pages/Settings.tsx', import.meta.u
 const file = ts.createSourceFile('Settings.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const panel = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'SecurityPanel')
 const selected = [
-  'returnToLogin', 'invalidateFactorContext', 'requireFactorSession', 'completeFactorChange',
+  'returnToLogin', 'invalidateSecurityContext', 'requireSecuritySession', 'completeFactorChange',
   'handleSetupTotp', 'handleEnableTotp', 'handleDisableTotp',
 ]
 const scope = panel.body.statements.filter(node => ts.isVariableStatement(node) &&
@@ -22,7 +22,7 @@ const factory = new Function(
   'getToken', 'apiFetch', 'localStorage', 'window', 'statusSession', 'totpSetupSession',
   'statusRequest', 'statusRetryBusy', 'setStatusRetryPending', 'setStatus', 'setStatusLoadFailed',
   'setTotpSecret', 'setTotpUri', 'totpFocusSource', 'setTotpSetupState', 'msg', 'setLoading',
-  'document', 'totpSecret', 'codeForm', 'disableTotpForm',
+  'document', 'totpSecret', 'codeForm', 'disableTotpForm', 'pwForm', 'sessionForm', 'sessionFailureFocusSource',
   compiled + '\nreturn { handleSetupTotp, handleEnableTotp, handleDisableTotp }',
 )
 const original = 'inert-original', replacement = 'inert-replacement'
@@ -33,7 +33,7 @@ function fixture({ token = original, statusToken = original, setupToken = origin
   const state = {
     status: { has_password: true, has_totp: false }, loadFailed: false,
     secret: 'inert-old-preview', uri: 'inert-old-uri', mode: 'setup',
-    warnings: [], errors: [], paths: [], requests: [], resets: 0,
+    warnings: [], errors: [], paths: [], requests: [], resets: 0, credentialResets: 0,
   }
   const opener = {}
   const actions = factory(
@@ -47,6 +47,7 @@ function fixture({ token = original, statusToken = original, setupToken = origin
       warning(value) { state.warnings.push(value) }, error(value) { state.errors.push(value) },
     }, () => {}, { activeElement: opener }, state.secret,
     { resetFields() { state.resets++ } }, { resetFields() { state.resets++ } },
+    { resetFields() { state.credentialResets++ } }, { resetFields() { state.credentialResets++ } }, { current: null },
   )
   return { ...actions, state, opener, statusSession, totpSetupSession, token: () => current, replace(value) { current = value } }
 }
@@ -63,8 +64,9 @@ test('confirmed enable and disable receipts can clear only their own submitted s
       await pending
       assert.equal(f.token(), replaced ? replacement : '')
       assert.deepEqual(f.state.paths, replaced ? [] : ['/login'])
-      assert.equal(f.state.resets, 1)
       if (replaced) {
+        assert.ok(f.state.resets >= 2)
+        assert.equal(f.state.credentialResets, 2)
         assert.equal(f.state.status, null)
         assert.equal(f.state.loadFailed, true)
         assert.equal(f.state.secret, '')
@@ -72,6 +74,9 @@ test('confirmed enable and disable receipts can clear only their own submitted s
         assert.equal(f.state.mode, 'idle')
         assert.equal(f.state.warnings.length, 1)
         assert.equal(f.statusSession.current, null)
+      } else {
+        assert.equal(f.state.resets, 1)
+        assert.equal(f.state.credentialResets, 0)
       }
     }
   }

@@ -17,6 +17,7 @@ const compiled = ts.transpileModule(action.getText(file) +
 { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const scope = new Function('getToken', 'setRevokingSessions', 'apiFetch', 'msg', 'sessionPasswordInput',
   'sessionFailureFocusSource', 'setSessionFailureFocusRequest', 'sessionForm', 'document',
+  'requireSecuritySession', 'invalidateSecurityContext',
   compiled + '\nreturn { handleRevokeSessions, applyFocus }')
 
 function fixture() {
@@ -35,7 +36,7 @@ function fixture() {
       original.isConnected = false
       if (document.activeElement === original) document.activeElement = body
       inputRef.current = { input: replacement, focus() { document.activeElement = replacement } }
-    } }, document)
+    } }, document, () => 'inert-current-session', () => assert.fail('unexpected invalidation'))
   return { ...api, document, original, replacement, body, other, focusSource, observations, response: () => settle }
 }
 

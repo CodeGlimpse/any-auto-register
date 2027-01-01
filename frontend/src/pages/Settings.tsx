@@ -1612,21 +1612,24 @@ function SecurityPanel() {
   }
 
   const handleChangePassword = async (values: { current_password: string; new_password: string; confirm: string }) => {
+    const submittedToken = requireSecuritySession()
+    if (!submittedToken) return
     if (values.new_password !== values.confirm) {
       msg.error('两次输入的新密码不一致')
       return
     }
     setLoading(true)
     try {
-      const submittedToken = getToken()
       await requireAdminPasswordChangeReceipt(() => apiFetch('/auth/change-password', {
         method: 'POST',
         body: JSON.stringify({ current_password: values.current_password, new_password: values.new_password }),
-      }))
+      }, submittedToken))
       // This receipt belongs to the session that submitted the change.
       if (getToken() === submittedToken) returnToLogin()
+      else invalidateSecurityContext()
     } catch (error) {
-      msg.error(error instanceof Error ? error.message : '未能确认密码是否已更新')
+      if (getToken() !== submittedToken) invalidateSecurityContext()
+      else msg.error(error instanceof Error ? error.message : '未能确认密码是否已更新')
     } finally {
       pwForm.resetFields()
       setLoading(false)
@@ -1634,19 +1637,27 @@ function SecurityPanel() {
   }
 
   const handleRevokeSessions = async (values: { current_password: string }) => {
+    const submittedToken = requireSecuritySession()
+    if (!submittedToken) return
     setRevokingSessions(true)
-    const submittedToken = getToken()
     let failed = false
     try {
       const result = await apiFetch('/auth/sessions/revoke-others', {
         method: 'POST',
         body: JSON.stringify({ current_password: values.current_password }),
-      })
+      }, submittedToken)
+      if (getToken() !== submittedToken) {
+        invalidateSecurityContext()
+        return
+      }
       if (result?.ok !== true) throw new Error('未能确认会话已撤销，请重试')
       msg.success('其他管理员会话和待验证登录已撤销')
     } catch (error) {
-      failed = true
-      msg.error(error instanceof Error ? error.message : '未能确认会话已撤销，请重试')
+      if (getToken() !== submittedToken) invalidateSecurityContext()
+      else {
+        failed = true
+        msg.error(error instanceof Error ? error.message : '未能确认会话已撤销，请重试')
+      }
     } finally {
       const field = sessionPasswordInput.current?.input
       if (failed && field && document.activeElement === field && getToken() === submittedToken) {
@@ -1658,9 +1669,16 @@ function SecurityPanel() {
     }
   }
 
-  // A confirmed factor change invalidates the session that authenticated it.
+  // All protection controls belong to the session whose status was verified.
   // An old receipt or setup preview must not erase or be applied to a newer login.
-  const invalidateFactorContext = () => {
+  const invalidateSecurityContext = () => {
+    // Ant Design form instances retain values when cards unmount. Never carry
+    // credentials or a provisional authenticator into a replacement session.
+    pwForm.resetFields()
+    sessionForm.resetFields()
+    codeForm.resetFields()
+    disableTotpForm.resetFields()
+    sessionFailureFocusSource.current = null
     statusSession.current = null
     totpSetupSession.current = null
     statusRequest.current += 1
@@ -1675,10 +1693,10 @@ function SecurityPanel() {
     msg.warning('管理员会话已更新，请重试读取保护状态。')
   }
 
-  const requireFactorSession = () => {
+  const requireSecuritySession = () => {
     const token = getToken()
     if (!token || statusSession.current !== token) {
-      invalidateFactorContext()
+      invalidateSecurityContext()
       return null
     }
     return token
@@ -1686,24 +1704,24 @@ function SecurityPanel() {
 
   const completeFactorChange = (submittedToken: string) => {
     if (getToken() === submittedToken) returnToLogin()
-    else invalidateFactorContext()
+    else invalidateSecurityContext()
   }
 
   const handleSetupTotp = async (event: MouseEvent<HTMLElement>) => {
     const opener = event.currentTarget
-    const submittedToken = requireFactorSession()
+    const submittedToken = requireSecuritySession()
     if (!submittedToken) return
     setLoading(true)
     try {
       const d = await apiFetch('/auth/2fa/setup', undefined, submittedToken)
-      if (getToken() !== submittedToken) { invalidateFactorContext(); return }
+      if (getToken() !== submittedToken) { invalidateSecurityContext(); return }
       totpSetupSession.current = submittedToken
       setTotpSecret(d.secret)
       setTotpUri(d.uri)
       totpFocusSource.current = document.activeElement === opener ? opener : null
       setTotpSetupState('setup')
     } catch (e: any) {
-      if (getToken() !== submittedToken) invalidateFactorContext()
+      if (getToken() !== submittedToken) invalidateSecurityContext()
       else msg.error(e.message)
     } finally {
       setLoading(false)
@@ -1722,9 +1740,9 @@ function SecurityPanel() {
   }
 
   const handleEnableTotp = async (values: { code: string; current_password: string }) => {
-    const submittedToken = requireFactorSession()
+    const submittedToken = requireSecuritySession()
     if (!submittedToken || totpSetupSession.current !== submittedToken) {
-      if (submittedToken) invalidateFactorContext()
+      if (submittedToken) invalidateSecurityContext()
       codeForm.resetFields()
       return
     }
@@ -1737,7 +1755,7 @@ function SecurityPanel() {
       if (result?.ok !== true) throw new Error('未能确认双因素认证已启用，请刷新后核对状态')
       completeFactorChange(submittedToken)
     } catch (e: any) {
-      if (getToken() !== submittedToken) invalidateFactorContext()
+      if (getToken() !== submittedToken) invalidateSecurityContext()
       else msg.error(e.message)
     } finally {
       codeForm.resetFields()
@@ -1746,7 +1764,7 @@ function SecurityPanel() {
   }
 
   const handleDisableTotp = async (values: { code: string; current_password: string }) => {
-    const submittedToken = requireFactorSession()
+    const submittedToken = requireSecuritySession()
     if (!submittedToken) {
       disableTotpForm.resetFields()
       return
@@ -1760,7 +1778,7 @@ function SecurityPanel() {
       if (result?.ok !== true) throw new Error('未能确认双因素认证已关闭，请刷新后核对状态')
       completeFactorChange(submittedToken)
     } catch (e: any) {
-      if (getToken() !== submittedToken) invalidateFactorContext()
+      if (getToken() !== submittedToken) invalidateSecurityContext()
       else msg.error(e.message)
     } finally {
       disableTotpForm.resetFields()

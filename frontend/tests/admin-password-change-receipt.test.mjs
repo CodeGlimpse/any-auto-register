@@ -47,17 +47,18 @@ test('a confirmed password change never clears a different current browser sessi
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText
   const makeHandler = new Function('getToken', 'apiFetch', 'requireAdminPasswordChangeReceipt', 'localStorage',
-    'window', 'msg', 'pwForm', 'setLoading', compiled + '\nreturn handleChangePassword')
+    'window', 'msg', 'pwForm', 'setLoading', 'requireSecuritySession', 'invalidateSecurityContext', compiled + '\nreturn handleChangePassword')
   for (const replaceToken of [false, true]) {
     let token = 'inert-original'
-    let finishRequest, resets = 0, requests = 0
+    let finishRequest, resets = 0, requests = 0, invalidations = 0
     const paths = [], errors = []
-    const handler = makeHandler(() => token, () => {
+    const handler = makeHandler(() => token, (_path, _options, expectedToken) => {
+      assert.equal(expectedToken, 'inert-original')
       requests += 1
       return new Promise(resolve => { finishRequest = resolve })
     }, requireAdminPasswordChangeReceipt, { removeItem() { token = '' } },
     { location: { assign: path => paths.push(path) } }, { error: error => errors.push(error) },
-    { resetFields() { resets += 1 } }, () => {})
+    { resetFields() { resets += 1 } }, () => {}, () => token, () => { invalidations += 1 })
     const result = handler({ current_password: 'synthetic', new_password: 'synthetic-new', confirm: 'synthetic-new' })
     if (replaceToken) token = 'inert-replacement'
     finishRequest({ ok: true })
@@ -67,5 +68,6 @@ test('a confirmed password change never clears a different current browser sessi
     assert.deepEqual(errors, [])
     assert.equal(requests, 1)
     assert.equal(resets, 1)
+    assert.equal(invalidations, replaceToken ? 1 : 0)
   }
 })

@@ -18,7 +18,7 @@ const compiled = ts.transpileModule(actions.map(node => node.getText(file)).join
 { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const scope = new Function('totpFocusSource', 'totpSetupInstructions', 'totpSetupButton', 'document', 'totpSetupState',
   'setLoading', 'apiFetch', 'setTotpSecret', 'setTotpUri', 'setTotpSetupState', 'msg', 'loading', 'codeForm',
-  'requireFactorSession', 'getToken', 'invalidateFactorContext', 'totpSetupSession',
+  'requireSecuritySession', 'getToken', 'invalidateSecurityContext', 'totpSetupSession',
   compiled + '\nreturn {handleSetupTotp, handleCancelTotp, applyFocus}')
 
 function fixture(from, {busy = false, focused = true} = {}) {
