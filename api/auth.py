@@ -57,6 +57,27 @@ def _login_slot():
         _login_slots.release()
 
 
+# Credential changes do expensive password checks too. Keep a separate
+# single-operation capacity for local admin changes: a blocked login must
+# not consume this slot, and credential changes must not fill login slots.
+# As with login, this is a per-process concurrency guard, not a rate limit.
+_credential_change_slots = BoundedSemaphore(1)
+
+
+@contextmanager
+def _credential_change_slot():
+    if not _credential_change_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="管理员安全设置正在处理，请稍后重试",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        yield
+    finally:
+        _credential_change_slots.release()
+
+
 # Store only token digests; legacy JWTs have no matching session and are rejected.
 class AdminSession(SQLModel, table=True):
     __tablename__ = "admin_sessions"
@@ -485,19 +506,20 @@ def revoke_other_sessions(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ):
     token = _bearer_token(credentials)
-    with Session(engine) as db:
-        _lookup(db, token)
-        stored = _config(db, "auth_password_hash")
-        if not _check_password(body.current_password, stored):
-            raise HTTPException(status_code=400, detail="当前密码错误")
-    with _write_auth() as db:
-        # Recheck under the same write lock used by issuance and rotation.
-        current = _lookup(db, token)
-        if _config(db, "auth_password_hash") != stored:
-            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
-        db.exec(delete(AdminSession).where(AdminSession.digest != current.digest))
-        record_admin_event(db, "other_sessions_revoked")
-    return {"ok": True}
+    with _credential_change_slot():
+        with Session(engine) as db:
+            _lookup(db, token)
+            stored = _config(db, "auth_password_hash")
+            if not _check_password(body.current_password, stored):
+                raise HTTPException(status_code=400, detail="当前密码错误")
+        with _write_auth() as db:
+            # Recheck under the same write lock used by issuance and rotation.
+            current = _lookup(db, token)
+            if _config(db, "auth_password_hash") != stored:
+                raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+            db.exec(delete(AdminSession).where(AdminSession.digest != current.digest))
+            record_admin_event(db, "other_sessions_revoked")
+        return {"ok": True}
 
 
 @router.post("/change-password")
@@ -510,20 +532,21 @@ def change_password(
         _validate_new_password(body.new_password)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    with Session(engine) as db:
-        _lookup(db, token)
-        stored = _config(db, "auth_password_hash")
-        if not _check_password(body.current_password, stored):
-            raise HTTPException(status_code=400, detail="当前密码错误")
-    replacement = _hash_pw(body.new_password)
-    with _write_auth() as db:
-        _lookup(db, token)
-        if _config(db, "auth_password_hash") != stored:
-            raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
-        _set_config(db, "auth_password_hash", replacement)
-        db.exec(delete(AdminSession))
-        record_admin_event(db, "password_changed")
-    return {"ok": True}
+    with _credential_change_slot():
+        with Session(engine) as db:
+            _lookup(db, token)
+            stored = _config(db, "auth_password_hash")
+            if not _check_password(body.current_password, stored):
+                raise HTTPException(status_code=400, detail="当前密码错误")
+        replacement = _hash_pw(body.new_password)
+        with _write_auth() as db:
+            _lookup(db, token)
+            if _config(db, "auth_password_hash") != stored:
+                raise HTTPException(status_code=401, detail="认证状态已变更，请重新登录")
+            _set_config(db, "auth_password_hash", replacement)
+            db.exec(delete(AdminSession))
+            record_admin_event(db, "password_changed")
+        return {"ok": True}
 
 
 @router.get("/2fa/setup", dependencies=[Depends(require_auth)])
@@ -553,29 +576,31 @@ def enable_2fa(body: EnableTotpRequest, credentials: Optional[HTTPAuthorizationC
     token = _bearer_token(credentials)
     if not re.fullmatch(r"[A-Z2-7]{32}", body.secret):
         raise HTTPException(status_code=400, detail="无效的密钥")
-    stored = _reauthenticate_totp_change(token, body.current_password)
-    with _write_auth() as db:
-        if _recheck_totp_change(db, token, stored):
-            raise HTTPException(status_code=409, detail="双因素认证已启用，不能直接替换")
-        if not _consume_totp_code(db, body.secret, body.code):
-            raise HTTPException(status_code=400, detail="验证码错误或已使用，请等待新验证码")
-        _set_config(db, "auth_totp_secret", body.secret)
-        db.exec(delete(AdminSession))
-        record_admin_event(db, "totp_enabled")
-    return {"ok": True}
+    with _credential_change_slot():
+        stored = _reauthenticate_totp_change(token, body.current_password)
+        with _write_auth() as db:
+            if _recheck_totp_change(db, token, stored):
+                raise HTTPException(status_code=409, detail="双因素认证已启用，不能直接替换")
+            if not _consume_totp_code(db, body.secret, body.code):
+                raise HTTPException(status_code=400, detail="验证码错误或已使用，请等待新验证码")
+            _set_config(db, "auth_totp_secret", body.secret)
+            db.exec(delete(AdminSession))
+            record_admin_event(db, "totp_enabled")
+        return {"ok": True}
 
 
 @router.post("/2fa/disable")
 def disable_2fa(body: ChangeTotpRequest, credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
     token = _bearer_token(credentials)
-    stored = _reauthenticate_totp_change(token, body.current_password)
-    with _write_auth() as db:
-        secret = _recheck_totp_change(db, token, stored)
-        if not secret:
-            raise HTTPException(status_code=409, detail="双因素认证尚未启用")
-        if not _consume_totp_code(db, secret, body.code):
-            raise HTTPException(status_code=400, detail="当前验证码错误或已使用，请等待新验证码")
-        _set_config(db, "auth_totp_secret", "")
-        db.exec(delete(AdminSession))
-        record_admin_event(db, "totp_disabled")
-    return {"ok": True}
+    with _credential_change_slot():
+        stored = _reauthenticate_totp_change(token, body.current_password)
+        with _write_auth() as db:
+            secret = _recheck_totp_change(db, token, stored)
+            if not secret:
+                raise HTTPException(status_code=409, detail="双因素认证尚未启用")
+            if not _consume_totp_code(db, secret, body.code):
+                raise HTTPException(status_code=400, detail="当前验证码错误或已使用，请等待新验证码")
+            _set_config(db, "auth_totp_secret", "")
+            db.exec(delete(AdminSession))
+            record_admin_event(db, "totp_disabled")
+        return {"ok": True}

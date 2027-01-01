@@ -893,3 +893,123 @@ def test_legacy_hash_upgrade_holds_same_login_capacity_until_authentication_fini
         assert sorted(response.status_code for response in replies) == [200, 401]
     assert _read_config(database, "auth_password_hash").startswith("pbkdf2_sha256$")
     assert log_in(client)["access_token"]
+
+
+def test_busy_credential_change_does_not_start_more_checks_or_block_login(isolated_admin, monkeypatch):
+    """Exercise only the isolated admin ASGI endpoints with synthetic inputs."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    client, _ = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    real_check = auth._check_password
+    release, entered = Event(), Event()
+    lock = Lock()
+    contended_checks = 0
+    held_password = "synthetic-held-wrong-password"
+    other_password = "synthetic-contended-wrong-password"
+
+    def controlled_check(password, stored):
+        nonlocal contended_checks
+        if password == held_password:
+            entered.set()
+            assert release.wait(15), "fixture did not release the held verification"
+        elif password == other_password:
+            with lock:
+                contended_checks += 1
+        return real_check(password, stored)
+
+    monkeypatch.setattr(auth, "_check_password", controlled_check)
+
+    def held_revocation():
+        with TestClient(client.app) as worker:
+            return worker.post("/api/auth/sessions/revoke-others", headers=bearer(token),
+                               json={"current_password": held_password})
+
+    requests = (
+        ("/api/auth/sessions/revoke-others", {"current_password": other_password}),
+        ("/api/auth/change-password", {"current_password": other_password, "new_password": CHANGED_PW}),
+        ("/api/auth/2fa/enable", {"current_password": other_password, "secret": auth.generate_totp_secret(), "code": "000000"}),
+        ("/api/auth/2fa/disable", {"current_password": other_password, "code": "000000"}),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(held_revocation)
+        try:
+            assert entered.wait(10)
+            for route, body in requests:
+                reply = client.post(route, headers=bearer(token), json=body)
+                assert reply.status_code == 429
+                assert reply.headers["retry-after"] == "1"
+                assert reply.headers["cache-control"] == "no-store"
+                assert other_password not in reply.text
+            with lock:
+                assert contended_checks == 0
+            # Recovery/status must not depend on the credential-change slot.
+            assert client.get("/api/auth/status", headers=bearer(token)).status_code == 200
+            assert log_in(client)["access_token"]
+        finally:
+            release.set()
+        assert pending.result(timeout=15).status_code == 400
+    assert client.post("/api/auth/sessions/revoke-others", headers=bearer(token),
+                       json={"current_password": ADMIN_PW}).status_code == 200
+
+
+def test_credential_change_capacity_covers_new_password_derivation(isolated_admin, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client, _ = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    real_hash = auth._hash_pw
+    entered, release = Event(), Event()
+
+    def held_replacement(password):
+        if password == CHANGED_PW:
+            entered.set()
+            assert release.wait(15), "fixture did not release the held derivation"
+        return real_hash(password)
+
+    monkeypatch.setattr(auth, "_hash_pw", held_replacement)
+
+    def change():
+        with TestClient(client.app) as worker:
+            return worker.post("/api/auth/change-password", headers=bearer(token),
+                               json={"current_password": ADMIN_PW, "new_password": CHANGED_PW})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(change)
+        try:
+            assert entered.wait(10)
+            busy = client.post("/api/auth/sessions/revoke-others", headers=bearer(token),
+                               json={"current_password": "synthetic-wrong-password"})
+            assert busy.status_code == 429
+            assert busy.headers["retry-after"] == "1"
+            assert client.get("/api/auth/status", headers=bearer(token)).status_code == 200
+        finally:
+            release.set()
+        assert pending.result(timeout=15).status_code == 200
+    assert client.get("/api/auth/status", headers=bearer(token)).status_code == 401
+    assert log_in(client, CHANGED_PW)["access_token"]
+
+
+def test_credential_change_capacity_released_after_verifier_exception(isolated_admin, monkeypatch):
+    client, _ = isolated_admin
+    auth.initialize_admin(ADMIN_PW)
+    token = log_in(client)["access_token"]
+    real_check = auth._check_password
+
+    def fault(password, stored):
+        raise RuntimeError("synthetic verifier exception")
+
+    monkeypatch.setattr(auth, "_check_password", fault)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="synthetic verifier exception"):
+            auth.revoke_other_sessions(
+                auth.RevokeOtherSessionsRequest(current_password=ADMIN_PW),
+                auth.HTTPAuthorizationCredentials(scheme="Bearer", credentials=token),
+            )
+    monkeypatch.setattr(auth, "_check_password", real_check)
+    assert client.post("/api/auth/sessions/revoke-others", headers=bearer(token),
+                       json={"current_password": ADMIN_PW}).status_code == 200
