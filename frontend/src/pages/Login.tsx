@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { App, Card, ConfigProvider, Form, Input, Button, Typography } from 'antd'
 import type { InputRef } from 'antd'
 import { LockOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
-import { parseAdminLoginReceipt } from '@/lib/adminLoginReceipt'
+import { parseAdminLoginReceipt, parseAdminVerificationReceipt } from '@/lib/adminLoginReceipt'
 import { readAdminBootstrapStatus } from '@/lib/adminBootstrapStatus'
 import { setToken } from '@/lib/utils'
 import { darkTheme } from '@/theme'
@@ -112,10 +112,11 @@ function LoginContent() {
         const detail = typeof data?.detail === 'string' ? data.detail : ''
         throw new Error(detail || (res.status === 401 ? '验证会话已失效，请重新输入密码' : '暂时无法验证，请稍后重试'))
       }
-      if (typeof data?.access_token !== 'string' || !data.access_token.trim()) {
+      const accessToken = parseAdminVerificationReceipt(data)
+      if (!accessToken) {
         throw new Error('验证返回不完整，请稍后重试')
       }
-      setToken(data.access_token)
+      setToken(accessToken)
       window.location.href = '/'
     } catch (error) {
       if (totpRequest.current === request) {
