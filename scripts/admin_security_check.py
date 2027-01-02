@@ -1,5 +1,6 @@
 """Check local administrator security settings without starting the service."""
 import argparse
+import base64
 from codecs import BOM_UTF8
 import ipaddress
 import json
@@ -168,6 +169,12 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
                 results["totp"] = (
                     admin_totp_configuration(secret) if isinstance(secret, str) else "invalid_configuration"
                 )
+                if results["totp"] == "configured":
+                    # RFC 4226 section 4 R6 requires at least 128 bits. Preserve
+                    # the existing decoder/login compatibility for legacy seeds;
+                    # this read-only diagnostic reports length, not actual entropy.
+                    key_bytes = len(base64.b32decode(secret.upper()))
+                    results["totp_key_length"] = "meets_minimum" if key_bytes >= 16 else "below_minimum"
                 if "not_configured" in (results["password_hash"], results["totp"]):
                     first_setting = _first_admin_setting_after_bom(_ENV_FILE)
                     if first_setting is not None:
@@ -195,6 +202,7 @@ def collect_local_checks(*, filesystem_only: bool = False) -> tuple[dict[str, st
         results["audit_table"] != "present",
         results["password_hash"] != "pbkdf2_sha256",
         results["totp"] != "configured",
+        results.get("totp_key_length") == "below_minimum",
     ))
     return results, int(action)
 
@@ -220,6 +228,10 @@ def main() -> None:
             print(SQLITE_ROLLBACK_REQUIRED_MESSAGE)
         if "admin_env_encoding" in results:
             print("The first administrator .env setting is ignored. Save .env as UTF-8 without a BOM, then rerun this check.")
+        if results.get("totp_key_length") == "below_minimum":
+            print("The configured TOTP key has fewer than 128 bits. Plan a secure rotation through the existing administrator settings; the check does not change credentials.")
+        if results.get("totp_key_length") is not None:
+            print("TOTP key length checks the decoded size only, not randomness or storage security.")
         if results.get("admin_idle_timeout") == "invalid_configuration":
             print("Set APP_ADMIN_IDLE_SECONDS to 0 (disabled) or an integer from 120 to 86400.")
         if any(results.get(key) == "missing_columns" for key in ("session_table", "audit_table")):

@@ -94,6 +94,7 @@ def test_self_check_json_classifies_nontext_admin_metadata(
     assert state["database"] == "read_only"
     assert state["password_hash"] == hash_status
     assert state["totp"] == totp_status
+    assert "totp_key_length" not in state
     assert state["session_table"] == state["audit_table"] == "present"
     assert lifecycle == ["disposed"] and not db_path.exists()
 
@@ -136,7 +137,7 @@ def test_local_cli_checks_columns_in_existing_admin_tables(
 
     filename = tmp_path / "synthetic-private-partial-restore.sqlite"
     verifier = "pbkdf2_sha256$600000$" + ("1" * 32) + "$" + ("2" * 64)
-    totp = "JBSWY3DPEHPK3PXP"
+    totp = auth.generate_totp_secret()
     schema = {
         "admin_sessions": {
             "digest": "TEXT PRIMARY KEY",
@@ -304,7 +305,7 @@ def test_idle_timeout_check_uses_startup_validation_without_echoing_value(tmp_pa
     monkeypatch.setenv("HOST", "127.0.0.1")
     auth.initialize_admin("synthetic-no-real-password")
     with auth._write_auth() as db:
-        auth._set_config(db, "auth_totp_secret", "JBSWY3DPEHPK3PXP")
+        auth._set_config(db, "auth_totp_secret", auth.generate_totp_secret())
     monkeypatch.setattr("sys.argv", ["admin_security_check", "--json"])
 
     try:
@@ -395,7 +396,7 @@ def test_security_check_requires_review_when_filesystem_modes_are_not_checked(tm
     monkeypatch.setattr(check, "os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setenv("HOST", "127.0.0.1")
     monkeypatch.delenv("APP_ADMIN_IDLE_SECONDS", raising=False)
-    secret = "JBSWY3DPEHPK3PXP"
+    secret = auth.generate_totp_secret()
     try:
         auth.initialize_admin("synthetic-admin-otherwise-ready")
         with auth._write_auth() as db:
@@ -528,3 +529,54 @@ def test_admin_bom_diagnostic_never_reads_the_setting_value():
 
     assert check._first_admin_setting_after_bom(KeyOnlyPath()) == ("auth_password_hash", "password_hash")
     assert sum(reads) == len(prefix)
+
+
+@pytest.mark.parametrize("source", ["database", "environment"])
+@pytest.mark.parametrize("size", [1, 10, 15, 16, 20])
+def test_self_check_reports_totp_key_length_without_changing_auth(tmp_path, monkeypatch, size, source):
+    import base64
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    filename = tmp_path / "synthetic-key-length.sqlite"
+    engine = create_engine(f"sqlite:///{filename}")
+    monkeypatch.setattr(auth, "engine", engine)
+    monkeypatch.setattr(auth, "_get_env_fallback_value", lambda key: "")
+    auth.initialize_admin("synthetic-key-length-password")
+    secret = base64.b32encode(bytes(range(1, size + 1))).decode("ascii")
+    if source == "environment":
+        secret = secret.lower()
+    # Legacy decoder compatibility is intentional: this is a diagnostic, not
+    # a forced rotation or an authentication lockout.
+    assert auth.admin_totp_configuration(secret) == "configured"
+    if source == "database":
+        with auth._write_auth() as db:
+            auth._set_config(db, "auth_totp_secret", secret)
+    engine.dispose()
+    filename.chmod(0o600)
+    original = filename.read_bytes()
+    root = Path(__file__).resolve().parents[1]
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
+    env.update(DATABASE_URL=f"sqlite:///{filename.as_posix()}", PYTHONPATH=str(root),
+               PYTHONDONTWRITEBYTECODE="1")
+    if source == "environment":
+        env["AUTH_TOTP_SECRET"] = secret
+    expected = "below_minimum" if size < 16 else "meets_minimum"
+    for options in (["--json"], []):
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.admin_security_check", *options],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert not result.stderr
+        assert secret not in result.stdout and filename.name not in result.stdout
+        assert result.returncode == int(size < 16 or os.name != "posix")
+        if options:
+            output = json.loads(result.stdout)
+            assert output["totp"] == "configured"
+            assert output["totp_key_length"] == expected
+        else:
+            assert f"totp_key_length: {expected}" in result.stdout
+            assert ("fewer than 128 bits" in result.stdout) is (size < 16)
+    assert filename.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {filename}
